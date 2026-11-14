@@ -192,7 +192,12 @@ def test_typ_alg_ppt_checked():
 
 def test_unsupported_ppt_is_refused_unless_the_caller_supports_it():
     header = {"alg": "ES256", "ppt": "div", "typ": "passport", "x5u": X5U}
-    payload = {"dest": {"tn": ["12155550131"]}, "iat": 1, "orig": {"tn": "12155550121"}}
+    payload = {
+        "dest": {"tn": ["12155550131"]},
+        "div": {"tn": "12155550141"},  # a "div" PASSporT carries the div claim (RFC 8946 sec. 3)
+        "iat": 1,
+        "orig": {"tn": "12155550121"},
+    }
     with pytest.raises(passport.PassportError, match="ppt"):
         passport.parse(encode_parts(header, payload))
     assert passport.parse(encode_parts(header, payload), supported_ppt=frozenset({"div"}))
@@ -236,6 +241,46 @@ def test_parse_reports_whether_the_wire_form_was_canonical(signer):
     token = spaced + "." + jws.b64url_encode(signer.sign(spaced.encode()))
     parsed = passport.verify(token, signer.verifier())  # a verifier checks what was sent
     assert parsed.canonical is False
+
+
+def forged(signer, header, payload_text):
+    """A token whose payload text is chosen byte for byte, signed by ``signer``."""
+    head = jws.b64url_encode(passport.canonical_json(header))
+    body = jws.b64url_encode(payload_text.encode())
+    message = f"{head}.{body}"
+    return message + "." + jws.b64url_encode(signer.sign(message.encode()))
+
+
+def test_parse_refuses_numbers_and_shapes_with_its_own_error(signer):
+    """Round 12 review C1 finding 4: only ``PassportError`` may leave ``parse``."""
+    shaken = claims.shaken_header(X5U)
+    base = (
+        '{"attest":"A","dest":{"tn":["12155550131"]},"iat":%s,'
+        '"orig":{"tn":"12155551212"},"origid":"123e4567-e89b-12d3-a456-426655440000"}'
+    )
+    for iat in ("1" + "0" * 400, "9" * 5000, "-" + "9" * 5000, "NaN", "1e999"):
+        with pytest.raises(passport.PassportError):
+            passport.parse(forged(signer, shaken, base % iat))
+    assert passport.parse(forged(signer, shaken, base % "1443208345")).payload["iat"] > 0
+    # a NumericDate past the year 9999 cannot be a time at all
+    with pytest.raises(passport.PassportError, match="iat"):
+        passport.parse(forged(signer, shaken, base % str(253402300800)))
+    assert passport.parse(forged(signer, shaken, base % str(253402300799)))
+    # a "div" claim of any other shape is refused when the token is parsed, not when it is linked
+    div_header = {"alg": "ES256", "ppt": "div", "typ": "passport", "x5u": X5U}
+    div_base = (
+        '{"dest":{"tn":["12155551214"]},"div":%s,"iat":1443208345,"orig":{"tn":"12155551212"}}'
+    )
+    for bad in ('"abc"', "{}", "5", '["tn"]', '{"tn":5}', '{"tn":"1","uri":"sip:a@b"}', "null"):
+        with pytest.raises(passport.PassportError, match="div"):
+            passport.parse(
+                forged(signer, div_header, div_base % bad), supported_ppt=frozenset({"div"})
+            )
+    ok = passport.parse(
+        forged(signer, div_header, div_base % '{"tn":"12155551213"}'),
+        supported_ppt=frozenset({"div"}),
+    )
+    assert ok.payload["div"] == {"tn": "12155551213"}
 
 
 def test_compact_form_round_trip(signer):

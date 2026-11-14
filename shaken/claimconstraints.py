@@ -188,6 +188,8 @@ def from_certificate(certificate: Certificate) -> tuple[JwtClaimConstraints, ...
 def check_claims(
     constraints: JwtClaimConstraints | Sequence[JwtClaimConstraints] | None,
     claims: Mapping[str, Any],
+    *,
+    absent_permitted_claim_invalid: bool = False,
 ) -> tuple[str, ...]:
     """Every way ``claims`` (a PASSporT payload) breaks what the certificate allows.
 
@@ -197,6 +199,13 @@ def check_claims(
     that is absent is not a violation of ``permittedValues`` (RFC 9118 sec. 4, second bullet).
     An ``ignored`` extension applies nothing beyond the baseline. A sequence (what
     ``from_certificate`` returns) applies every member, so a claims set must satisfy each one.
+
+    ``absent_permitted_claim_invalid`` is the owner's choice on a conflict inside RFC 8226 (ROADMAP
+    row ``finding.rfc8226-absent-permitted-claim``): its sec. 8 example says a verifier treats as
+    invalid a PASSporT "that does not include the "confidence" claim with a "high" value", while
+    its ASN.1 comment says "If the claim name is present, the claim MUST contain one of the listed
+    values". When true, a claim named in ``permittedValues`` of an RFC 8226 extension must be
+    present; an RFC 9118 extension keeps its own explicit rule. The default is the second reading.
     """
     problems = [f"{name} must appear" for name in sorted(BASELINE_CLAIMS - claims.keys())]
     if constraints is None:
@@ -204,11 +213,13 @@ def check_claims(
     if isinstance(constraints, JwtClaimConstraints):
         constraints = (constraints,)
     for one in constraints:
-        problems += _check_one(one, claims)
+        problems += _check_one(one, claims, absent_permitted_claim_invalid)
     return tuple(problems)
 
 
-def _check_one(constraints: JwtClaimConstraints, claims: Mapping[str, Any]) -> list[str]:
+def _check_one(
+    constraints: JwtClaimConstraints, claims: Mapping[str, Any], absent_invalid: bool = False
+) -> list[str]:
     """The violations of one extension, beyond the baseline."""
     problems: list[str] = []
     if constraints.ignored:
@@ -219,6 +230,13 @@ def _check_one(constraints: JwtClaimConstraints, claims: Mapping[str, Any]) -> l
         if name not in claims and name not in BASELINE_CLAIMS
     ]
     for name, values in constraints.permitted_values:
+        if (
+            absent_invalid
+            and not constraints.enhanced
+            and name not in claims
+            and name not in BASELINE_CLAIMS
+        ):
+            problems.append(f"{name} must appear (permittedValues, RFC 8226 sec. 8)")
         if name in claims and not (isinstance(claims[name], str) and claims[name] in values):
             problems.append(f"{name} must be one of {list(values)} (permittedValues)")
     problems += [

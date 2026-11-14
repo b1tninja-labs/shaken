@@ -98,6 +98,22 @@ def test_claim_constraints():
     assert check_claims(None, {"iat": 1}) == ("dest must appear", "orig must appear")
 
 
+def test_absent_permitted_claim_is_the_owners_parameter():
+    """RFC 8226 sec. 8 reads both ways on an absent claim (ROADMAP `finding.rfc8226-absent-permitted-claim`).
+
+    The default keeps RFC 9118's rule; ``absent_permitted_claim_invalid=True`` applies the strict
+    reading of RFC 8226's own "confidence" example, to the RFC 8226 extension only.
+    """
+    only = parse_constraints(ext(permitted=("b", "x")), enhanced=False)
+    assert check_claims(only, BASE) == ()
+    strict = check_claims(only, BASE, absent_permitted_claim_invalid=True)
+    assert strict == ("b must appear (permittedValues, RFC 8226 sec. 8)",)
+    assert check_claims(only, BASE | {"b": "x"}, absent_permitted_claim_invalid=True) == ()
+    # RFC 9118 sec. 4 is explicit for its own extension, so the parameter leaves it alone
+    enhanced = parse_constraints(ext(permitted=("b", "x")), enhanced=True)
+    assert check_claims(enhanced, BASE, absent_permitted_claim_invalid=True) == ()
+
+
 def test_rfc8226_form_and_malformed_values():
     legacy = parse_constraints(ext(include=["a"], permitted=("b", "x", "y")), enhanced=False)
     assert legacy.must_include == ("a",)

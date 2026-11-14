@@ -26,7 +26,7 @@ from shaken.claimconstraints import ID_PE_EJWT_CLAIM_CONSTRAINTS, ID_PE_JWT_CLAI
 from shaken.claims import shaken_claims, shaken_header
 from shaken.credentials import CredentialError
 from shaken.div import ChainError, div_claims, div_header, div_o_claims
-from shaken.jws import Es256Signer
+from shaken.jws import Es256Signer, b64url_encode
 from shaken.tnauth import ID_PE_TNAUTHLIST
 from shaken.verify import (
     DateCheck,
@@ -71,11 +71,13 @@ def verify_passport(*args, **kwargs):
 
 def verify_div_chains(*args, **kwargs):
     kwargs.setdefault("inputs", CHECKED)
+    kwargs.setdefault("originator", ("tn", ORIG))
     return _verify_div_chains(*args, **kwargs)
 
 
 def verify_div_o(*args, **kwargs):
     kwargs.setdefault("inputs", CHECKED)
+    kwargs.setdefault("originator", ("tn", ORIG))
     return _verify_div_o(*args, **kwargs)
 
 
@@ -519,21 +521,21 @@ def test_div_chain_step_5_every_signature_in_the_chain():
     # spoil the signature of the middle one: it is neither the outermost nor the innermost
     middle = tokens[1]
     tokens[1] = middle[:-4] + ("AAAA" if not middle.endswith("AAAA") else "BBBB")
-    (verdict,) = verify_div_chains(tokens, credentials, (ROOT,), AT, ("tn", THIRD))
-    assert not verdict.ok
-    assert any(why.startswith("step 5: member 1") for why in verdict.reasons)
+    # a token that does not verify is pruned before linking (round 12 review C1 finding 3), so
+    # the chain it belonged to cannot complete, and the refusal names the token
+    with pytest.raises(ChainError, match=r"did not verify.*token 1"):
+        verify_div_chains(tokens, credentials, (ROOT,), AT, ("tn", THIRD))
     # and the innermost signed by a key under another root
     stranger = Party("stranger", [ORIG], issuer=("other root", OTHER_ROOT_KEY))
     inner = shaken_token(stranger)
-    (untrusted,) = verify_div_chains(
-        [inner, div_token(first, SECOND, FIRST)],
-        resolver(stranger, first),
-        (ROOT,),
-        AT,
-        ("tn", SECOND),
-    )
-    assert not untrusted.ok
-    assert any(why.startswith("step 5: member 1") for why in untrusted.reasons)
+    with pytest.raises(ChainError, match=r"did not verify.*token 0"):
+        verify_div_chains(
+            [inner, div_token(first, SECOND, FIRST)],
+            resolver(stranger, first),
+            (ROOT,),
+            AT,
+            ("tn", SECOND),
+        )
 
 
 def test_div_chain_without_a_complete_chain_cannot_be_validated():
@@ -653,3 +655,257 @@ def test_date_freshness_compares_the_iat_of_the_full_form():
     assert check_date_freshness(date + datetime.timedelta(milliseconds=500), AT, iat=NOW - 10) == (
         DateCheck(False, False)
     )
+
+
+# --- round 12 review C1 (second pass): findings 1, 3, 4, 5, 9 -----------------------------------
+
+VICTIM = "12025550100"
+
+
+def retargeted(inner_party, div_party, *, original=False):
+    """A spoof: ``inner_party`` signs a token for VICTIM's number, ``div_party`` retargets it.
+
+    ``div_party`` holds FIRST only, so the step 2 check over the ``div`` identity passes; whether
+    ``inner_party`` may speak for VICTIM is what the verifier has to ask.
+    """
+    claims = shaken_claims(VICTIM, [FIRST], iat=NOW, attest="A", origid=ORIGID)
+    inner = passport.create(claims, shaken_header(inner_party.x5u), inner_party.signer)
+    original_claims = {"dest": {"tn": [FIRST]}, "iat": NOW, "orig": {"tn": VICTIM}}
+    if original:
+        outer_claims = div_o_claims(
+            original_claims, inner, diverted_from=("tn", FIRST), new_dest={"tn": [SECOND]}
+        )
+    else:
+        outer_claims = div_claims(
+            original_claims, diverted_from=("tn", FIRST), new_dest={"tn": [SECOND]}
+        )
+    outer = passport.create(
+        outer_claims, div_header(div_party.x5u, original=original), div_party.signer
+    )
+    return inner, outer
+
+
+def test_div_chain_the_innermost_signer_must_speak_for_its_orig():
+    """Round 12 review C1 finding 1: an inner token's signer was never held to its ``orig``.
+
+    RFC 8946 sec. 4.2 step 3 ends: "the verification service validates the relationship of the
+    "orig" field to the SIP-level call signaling per the guidance in [RFC8224], Section 6.2, Step
+    2", and RFC 8226 sec. 9 gives the signer authority over the numbers its list covers.
+    """
+    liar = Party("liar", [FIRST])  # a valid STI credential, for another number
+    inner, outer = retargeted(liar, liar)
+    credentials = resolver(liar)
+    target = ("tn", SECOND)
+    # the PoC call: nobody says who the originator is, so nothing may be accepted
+    (bare,) = _verify_div_chains([inner, outer], credentials, (ROOT,), AT, target, inputs=CHECKED)
+    assert not bare.ok
+    assert any("originating identity" in why for why in bare.reasons)
+    # told the originator, the verifier asks whether the innermost signer may speak for it
+    (spoof,) = verify_div_chains(
+        [inner, outer], credentials, (ROOT,), AT, target, originator=("tn", VICTIM)
+    )
+    assert not spoof.ok
+    assert any(why.startswith("step 3") and "does not cover" in why for why in spoof.reasons)
+    # skipping the comparison with the SIP request never skips the signer's authority
+    (skipped,) = verify_div_chains(
+        [inner, outer], credentials, (ROOT,), AT, target, originator=None, skip_originator=True
+    )
+    assert not skipped.ok
+    assert any("does not cover" in why for why in skipped.reasons)
+    # control: the number's holder signed the inner token
+    holder = Party("holder", [VICTIM])
+    inner, outer = retargeted(holder, liar)
+    credentials = resolver(holder, liar)
+    (good,) = verify_div_chains(
+        [inner, outer], credentials, (ROOT,), AT, target, originator=("tn", VICTIM)
+    )
+    assert good.ok, good.reasons
+    assert good.checks_skipped == ()
+    # and a call whose signalling names another originator is not this chain's call
+    (other,) = verify_div_chains(
+        [inner, outer], credentials, (ROOT,), AT, target, originator=("tn", ORIG)
+    )
+    assert not other.ok
+    assert any("not the originating identity" in why for why in other.reasons)
+    (waived,) = verify_div_chains(
+        [inner, outer], credentials, (ROOT,), AT, target, originator=None, skip_originator=True
+    )
+    assert waived.ok
+    assert len(waived.checks_skipped) == 1
+    assert "originating" in waived.checks_skipped[0]
+
+
+def test_div_o_the_innermost_nested_signer_must_speak_for_its_orig():
+    liar = Party("liar", [FIRST])
+    _inner, outer = retargeted(liar, liar, original=True)
+    target = ("tn", SECOND)
+    spoof = verify_div_o(outer, resolver(liar), (ROOT,), AT, target, originator=("tn", VICTIM))
+    assert not spoof.ok
+    assert any(why.startswith("step 3") and "does not cover" in why for why in spoof.reasons)
+    bare = _verify_div_o(outer, resolver(liar), (ROOT,), AT, target, inputs=CHECKED)
+    assert not bare.ok
+    holder = Party("holder", [VICTIM])
+    _inner, outer = retargeted(holder, liar, original=True)
+    good = verify_div_o(
+        outer, resolver(holder, liar), (ROOT,), AT, target, originator=("tn", VICTIM)
+    )
+    assert good.ok, good.reasons
+
+
+def corrupt(token):
+    return token[:-4] + ("AAAA" if not token.endswith("AAAA") else "BBBB")
+
+
+def test_div_chains_prune_unverified_tokens_before_linking_and_bound_their_number():
+    """Round 12 review C1 finding 3: signatures are checked before the chains are enumerated."""
+    party = Party("mutual", [FIRST])
+    credentials_asked = []
+    table = resolver(party)
+
+    def counting(parsed):
+        credentials_asked.append(parsed.header["x5u"])
+        return table(parsed)
+
+    orig = {"tn": ORIG}
+    tokens = []
+    for i in range(8):
+        claims = {"dest": {"tn": [FIRST]}, "div": {"tn": FIRST}, "iat": NOW + i, "orig": orig}
+        tokens.append(passport.create(claims, div_header(party.x5u), party.signer))
+    outermost = {"dest": {"tn": [SECOND]}, "div": {"tn": FIRST}, "iat": NOW, "orig": orig}
+    tokens.append(passport.create(outermost, div_header(party.x5u), party.signer))
+    tokens.append(original_token(party))
+    garbage = [corrupt(t) for t in tokens]
+    started = datetime.datetime.now(datetime.UTC)
+    with pytest.raises(ChainError, match="did not verify"):
+        verify_div_chains(garbage, counting, (ROOT,), AT, ("tn", SECOND))
+    assert (datetime.datetime.now(datetime.UTC) - started).total_seconds() < 5
+    assert len(credentials_asked) == len(garbage)  # every token looked at once, none enumerated
+    # the genuine tokens are mutually referring too: the budget refuses them loudly
+    with pytest.raises(ChainError, match="budget"):
+        verify_div_chains(tokens, counting, (ROOT,), AT, ("tn", SECOND))
+    # a request with more tokens than the bound never reaches the credential function
+    credentials_asked.clear()
+    with pytest.raises(ChainError, match="tokens"):
+        verify_div_chains([tokens[0]] * 40, counting, (ROOT,), AT, ("tn", SECOND))
+    assert credentials_asked == []
+
+
+def forge(party, header, payload_text):
+    """A token with a chosen payload text and a real signature by ``party``."""
+    head = b64url_encode(passport.canonical_json(header))
+    message = f"{head}.{b64url_encode(payload_text.encode())}"
+    return message + "." + b64url_encode(party.signer.sign(message.encode()))
+
+
+def test_malformed_claims_leave_only_the_librarys_own_errors():
+    """Round 12 review C1 finding 4: TypeError, KeyError, OverflowError and ValueError escaped."""
+    origin, first, _second = chain_world()
+    credentials = resolver(origin, first)
+    target = ("tn", SECOND)
+    header = div_header(first.x5u)
+    base = '{"dest":{"tn":["%s"]},"div":%s,"iat":%d,"orig":{"tn":"%s"}}'
+    for bad in ('"abc"', "{}", "5", '["tn"]', '{"tn":["x"]}'):
+        token = forge(first, header, base % (SECOND, bad, NOW, ORIG))
+        with pytest.raises(VerificationError):
+            verify_div_chains([original_token(origin), token], credentials, (ROOT,), AT, target)
+    shaken = shaken_header(origin.x5u)
+    payload = '{"attest":"A","dest":{"tn":["%s"]},"iat":%s,"orig":{"tn":"%s"},"origid":"%s"}'
+    for iat in ("1" + "0" * 400, "9" * 5000):
+        token = forge(origin, shaken, payload % (FIRST, iat, ORIG, ORIGID))
+        for skip in (False, True):
+            with pytest.raises(VerificationError):
+                verify_passport(
+                    token, resolver(origin), (ROOT,), AT, originator=("tn", ORIG),
+                    skip_freshness=skip,
+                )  # fmt: skip
+        with pytest.raises(VerificationError):
+            verify_div_chains(
+                [token, div_token(first, SECOND, FIRST)], credentials, (ROOT,), AT, target
+            )
+
+
+def ca_party_world(ca_numbers, *, ca_extension=True):
+    """A sub-CA under ROOT with an optional TNAuthList, and a signer under it holding ORIG."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    extensions = [(ID_PE_TNAUTHLIST, ca_numbers)] if ca_extension else []
+    sub = mint("sub ca", "sti root", key, ROOT_KEY, ca=True, extensions=extensions)
+    party = Party("origin", [ORIG], issuer=("sub ca", key))
+    return sub, party
+
+
+def test_the_tn_authlist_of_a_ca_in_the_path_limits_the_signer():
+    """Round 12 review C1 finding 5, from RFC 8226 sec. 9 para 2 (a CA's list limits the paths)."""
+    sub, party = ca_party_world(tn_list(SECOND))  # the CA may delegate SECOND only
+    token = shaken_token(party)
+    credentials = resolver(party, intermediates=(sub,))
+    with pytest.raises(VerificationError, match=r"CA certificate.*does not cover"):
+        verify_passport(token, credentials, (ROOT,), AT, originator=("tn", ORIG))
+    # the same check on the bare function, given the certificates of the path
+    with pytest.raises(VerificationError, match="CA certificate"):
+        check_tn_authority(party.cert, ("tn", ORIG), ca_certificates=(sub,))
+    check_tn_authority(party.cert, ("tn", ORIG))  # without the path the old answer stands
+    # controls: a CA that covers the number, and a CA with no list (unrestricted)
+    covering, party = ca_party_world(tn_list(ORIG, SECOND))
+    verified = verify_passport(
+        shaken_token(party), resolver(party, intermediates=(covering,)), (ROOT,), AT,
+        originator=("tn", ORIG),
+    )  # fmt: skip
+    assert verified.checks_skipped == ()
+    unrestricted, party = ca_party_world(b"", ca_extension=False)
+    assert verify_passport(
+        shaken_token(party), resolver(party, intermediates=(unrestricted,)), (ROOT,), AT,
+        originator=("tn", ORIG),
+    )  # fmt: skip
+    # a CA whose list names a Service Provider Code cannot be resolved here: refused
+    spc_list = seq(tlv(0xA0, ia5("1234")))
+    spc_ca, party = ca_party_world(spc_list)
+    with pytest.raises(VerificationError, match="Service Provider Code"):
+        verify_passport(
+            shaken_token(party), resolver(party, intermediates=(spc_ca,)), (ROOT,), AT,
+            originator=("tn", ORIG),
+        )  # fmt: skip
+    # a malformed list on a CA fails closed
+    broken, party = ca_party_world(b"\x04\x00")
+    with pytest.raises(VerificationError, match="malformed"):
+        verify_passport(
+            shaken_token(party), resolver(party, intermediates=(broken,)), (ROOT,), AT,
+            originator=("tn", ORIG),
+        )  # fmt: skip
+
+
+def test_the_tn_authlist_of_the_trust_anchor_limits_the_signer():
+    key = ec.generate_private_key(ec.SECP256R1())
+    limited_root = mint(
+        "limited root", "limited root", key, key, ca=True,
+        extensions=[(ID_PE_TNAUTHLIST, tn_list(SECOND))],
+    )  # fmt: skip
+    party = Party("origin", [ORIG], issuer=("limited root", key))
+    with pytest.raises(VerificationError, match=r"CA certificate.*does not cover"):
+        verify_passport(
+            shaken_token(party), resolver(party), (limited_root,), AT, originator=("tn", ORIG)
+        )
+
+
+def test_the_div_signers_are_held_to_the_cas_in_their_paths_too():
+    sub, party = ca_party_world(tn_list(SECOND))
+    inner = shaken_token(party)
+    div = div_token(party, SECOND, FIRST)
+    # the CA allows SECOND, and the party's own list allows ORIG only: step 2 (the div identity
+    # FIRST) fails on the party's list, and the innermost check (ORIG) fails on the CA's
+    (verdict,) = verify_div_chains(
+        [inner, div], resolver(party, intermediates=(sub,)), (ROOT,), AT, ("tn", SECOND)
+    )
+    assert not verdict.ok
+    assert any("CA certificate" in why for why in verdict.reasons)
+
+
+def test_the_absent_permitted_claim_parameter_reaches_verify_passport():
+    """Finding 9: ROADMAP `finding.rfc8226-absent-permitted-claim`; the default is RFC 9118's rule."""
+    permitted = (ID_PE_JWT_CLAIM_CONSTRAINTS, constraints(permitted=("confidence", "high")))
+    party = Party("confident", [ORIG], extra=[permitted])
+    token = shaken_token(party)  # carries no "confidence" claim
+    assert verify_passport(token, resolver(party), (ROOT,), AT, skip_authority=True)
+    strict = Policy(absent_permitted_claim_invalid=True)
+    with pytest.raises(VerificationError) as caught:
+        verify_passport(token, resolver(party), (ROOT,), AT, skip_authority=True, policy=strict)
+    assert caught.value.reasons == ("confidence must appear (permittedValues, RFC 8226 sec. 8)",)

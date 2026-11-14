@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .claims import ClaimsError, validate_claims, validate_shaken_claims
+from .div import PPT_DIV, PPT_DIV_O, validate_div_claims
 from .jws import (
     SIGNATURE_OCTETS,
     JwsError,
@@ -126,8 +127,11 @@ def _check_header(header: Mapping[str, Any]) -> None:
 
 def _check_claims(header: Mapping[str, Any], claims: Mapping[str, Any]) -> None:
     try:
-        if header.get("ppt") == "shaken":
+        ppt = header.get("ppt")
+        if ppt == "shaken":
             validate_shaken_claims(claims)
+        elif ppt in (PPT_DIV, PPT_DIV_O):
+            validate_div_claims(claims, ppt)
         else:
             validate_claims(claims)
     except ClaimsError as error:
@@ -192,7 +196,10 @@ def _load_object(raw: bytes, what: str) -> dict[str, Any]:
             object_pairs_hook=_no_duplicates,
             parse_constant=_refuse_constant,
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+    except PassportError:
+        raise
+    except (UnicodeDecodeError, ValueError, RecursionError, OverflowError) as error:
+        # ValueError covers JSONDecodeError and the integer digit limit (4300 digits by default)
         raise PassportError(f"the {what} is not valid UTF-8 JSON: {error}") from error
     if not isinstance(value, dict):
         raise PassportError(f"the {what} must be a JSON object")

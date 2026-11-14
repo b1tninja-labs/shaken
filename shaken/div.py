@@ -13,15 +13,16 @@ alike. ``tests/test_div.py`` pins that as a finding, not as something this modul
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .claims import ClaimsError, validate_claims
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-
 __all__ = [
+    "MAX_NODES",
+    "MAX_PASSPORTS",
+    "MAX_PATHS",
     "PPT_DIV",
     "PPT_DIV_O",
     "ChainError",
@@ -39,6 +40,12 @@ _ALLOWED_DIV = frozenset({"orig", "dest", "iat", "div"})
 _ALLOWED_DIV_O = _ALLOWED_DIV | {"opt"}
 _TOKEN_PARTS = 3
 _MAX_CHAIN = 16  # a bound on the walk, not a protocol limit: real chains are one to three long
+MAX_PASSPORTS = 16
+"""Most claims sets ``link_chains`` takes. A convention of this library, not an RFC limit."""
+MAX_PATHS = 16
+"""Most chains ``link_chains`` returns: one per outermost-innermost pair, so real requests need 1-3."""
+MAX_NODES = 1024
+"""Most steps of the chain walk ``link_chains`` takes before it refuses."""
 
 
 class ChainError(ValueError):
@@ -185,7 +192,26 @@ def _holds(dest: Mapping[str, Any], div: Mapping[str, Any]) -> bool:
     return div[kind] in dest.get(kind, ())
 
 
-def link_chains(passports: Sequence[Mapping[str, Any]]) -> tuple[DivChain, ...]:
+def _check_shape(index: int, claims: object) -> None:
+    """Refuse, with ``ChainError``, a claims set the linking below could not read safely."""
+    try:
+        if not isinstance(claims, Mapping):
+            raise ClaimsError("not an object")
+        if "div" in claims:
+            validate_div_claims(claims, PPT_DIV_O if "opt" in claims else PPT_DIV)
+        else:
+            validate_claims(claims)
+    except ClaimsError as error:
+        raise ChainError(f"passport {index} is malformed: {error}") from error
+
+
+def link_chains(
+    passports: Sequence[Mapping[str, Any]],
+    *,
+    max_passports: int = MAX_PASSPORTS,
+    max_paths: int = MAX_PATHS,
+    max_nodes: int = MAX_NODES,
+) -> tuple[DivChain, ...]:
     """Link the claims sets of one request into retargeting chains (RFC 8946 sec. 4.2).
 
     For each "div" PASSporT the verifier "MUST find an earlier PASSporT that contains a "dest"
@@ -195,41 +221,59 @@ def link_chains(passports: Sequence[Mapping[str, Any]]) -> tuple[DivChain, ...]:
     outermost PASSporT is a "div" that no other "div" refers to. A parent must share ``orig``
     (step 3), so a PASSporT with the same ``dest`` but another ``orig`` is not a parent.
 
-    Signatures and freshness are not looked at. Order of ``passports`` is not significant, because
-    Identity header fields are not ordered (sec. 3 para 15).
+    Signatures and freshness are not looked at, so a caller must not hand this tokens it has not
+    verified: the enumeration below can be made large by mutually referring "div" claims sets
+    (every simple path is a chain). It has a budget, and refuses loudly instead of returning part
+    of the answer: ``max_passports`` claims sets, ``max_paths`` chains and ``max_nodes`` steps of
+    the walk. The defaults are conventions of this library (RFC 8946 sec. 4.2 puts no number on a
+    request; real ones carry one to three chains). The parent graph is built once. Order of
+    ``passports`` is not significant, because Identity header fields are not ordered (sec. 3
+    para 15).
 
     Raises:
-        ChainError: a "div" PASSporT has no parent, a chain loops or is implausibly long, or there
-            is no "div" PASSporT at all.
+        ChainError: a claims set is malformed, a "div" PASSporT has no parent, a chain loops or is
+            implausibly long, there is no "div" PASSporT at all, or a budget ran out.
     """
+    if len(passports) > max_passports:
+        raise ChainError(
+            f"{len(passports)} passports is over the budget of {max_passports} passports"
+        )
+    for index, claims in enumerate(passports):
+        _check_shape(index, claims)
     divs = [i for i, claims in enumerate(passports) if _is_div(claims)]
     if not divs:
         raise ChainError("no div PASSporT in the request")
-
-    def parents(index: int) -> list[int]:
-        me = passports[index]
-        return [
+    parent_of: dict[int, list[int]] = {
+        i: [
             j
             for j, other in enumerate(passports)
-            if j != index
-            and other.get("orig") == me.get("orig")
-            and _holds(other.get("dest", {}), me["div"])
+            if j != i
+            and other["orig"] == passports[i]["orig"]
+            and _holds(other["dest"], passports[i]["div"])
         ]
-
-    referred = {p for i in divs for p in parents(i)}
+        for i in divs
+    }
+    referred = {p for i in divs for p in parent_of[i]}
     outermost = [i for i in divs if i not in referred]
     if not outermost:
         raise ChainError("the div PASSporTs refer to one another in a loop")
     chains: list[DivChain] = []
+    visited = 0
 
     def walk(path: list[int]) -> None:
+        nonlocal visited
+        visited += 1
+        if visited > max_nodes:
+            raise ChainError(f"div chain budget exceeded: more than {max_nodes} nodes visited")
         if len(path) > _MAX_CHAIN:
             raise ChainError("div chain is longer than the bound")
         tail = path[-1]
-        if not _is_div(passports[tail]):
+        if tail not in parent_of:
+            if len(chains) >= max_paths:
+                raise ChainError(f"div chain budget exceeded: more than {max_paths} paths")
             chains.append(DivChain(tuple(passports[i] for i in path)))
             return
-        found = [p for p in parents(tail) if p not in path]
+        found = [p for p in parent_of[tail] if p not in path]
         if not found:
             raise ChainError("a div PASSporT has no earlier PASSporT whose dest holds its div")
         for parent in found:

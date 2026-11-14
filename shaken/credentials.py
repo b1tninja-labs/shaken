@@ -139,7 +139,9 @@ def validate_chain(
     The trust anchor's own validity at ``at`` is checked here as well, which sec. 6.1 does not ask
     for: an anchor that has expired is a pinned root nobody has renewed.
 
-    A certificate's ``TNAuthList`` is not consulted: ``verify.tn-authority`` does that, after this.
+    A certificate's ``TNAuthList`` is not consulted: ``verify.check_tn_authority`` does that, after
+    this, over the signer and over the CA certificates and trust anchor of the returned path
+    (RFC 8226 sec. 9).
 
     Raises:
         CredentialError: no candidate path validates, or ``pkix`` could not decide; the message

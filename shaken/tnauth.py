@@ -163,6 +163,12 @@ def from_certificate(certificate: Certificate) -> tuple[TNEntry, ...] | None:
     return parse_tn_auth_list(extension.value)
 
 
+def _is_ascii_digits(text: str) -> bool:
+    # ``str.isdigit`` is true for Arabic-Indic digits and superscripts, and ``int`` then either
+    # reads them as another number or raises: only 0-9 are telephone digits (RFC 8226 sec. 9).
+    return bool(text) and set(text) <= _DIGITS
+
+
 def covers(entries: tuple[TNEntry, ...], number: str) -> bool | None:
     """Does the list authorise ``number`` (a canonical digit string, RFC 8224 sec. 8.3)?
 
@@ -180,7 +186,7 @@ def covers(entries: tuple[TNEntry, ...], number: str) -> bool | None:
         elif isinstance(entry, TelephoneNumberRange):
             if (
                 len(number) == len(entry.start)
-                and number.isdigit()
+                and _is_ascii_digits(number)
                 and int(entry.start) <= int(number) < int(entry.start) + entry.count
             ):
                 return True

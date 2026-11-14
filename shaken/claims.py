@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ATTEST_LEVELS",
+    "MAX_IAT",
     "ClaimsError",
     "shaken_claims",
     "shaken_header",
@@ -27,6 +28,11 @@ __all__ = [
 
 ATTEST_LEVELS = {"A": "Full Attestation", "B": "Partial Attestation", "C": "Gateway Attestation"}
 """RFC 8588 sec. 4 para 1: the three values of "attest" and what they stand for."""
+
+MAX_IAT = 253402300799
+"""Largest ``iat`` accepted: 9999-12-31T23:59:59Z, the last second ``datetime`` can hold. A
+convention of this library, not an RFC limit (RFC 8225 sec. 5.1.1 names no bound): a number that
+size is no time at all, and an unbounded integer is an exception waiting in the freshness check."""
 
 Claims = dict[str, Any]
 
@@ -41,6 +47,8 @@ def _check_iat(iat: object) -> int:
         raise ClaimsError(f'"iat" must be a JSON number (an int), got {type(iat).__name__}')
     if iat < 0:
         raise ClaimsError('"iat" is a NumericDate and cannot be negative')
+    if iat > MAX_IAT:
+        raise ClaimsError('"iat" is past the year 9999: not a time a verifier can compare')
     return iat
 
 

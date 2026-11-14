@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 
 import pytest
 
@@ -138,6 +139,53 @@ def test_chains_link_div_passports_to_their_originals():
     # one div retargeting from two innermost PASSporTs gives two chains (step 5)
     twin = ORIGINAL | {"iat": 1443208999}
     assert len(link_chains([ORIGINAL, twin, first])) == 2
+
+
+def mutual_divs(n):
+    """``n`` "div" claims sets that all refer to one another, one outermost div, one original."""
+    orig = {"tn": "12155551212"}
+    mids = [
+        {"dest": {"tn": ["12155551213"]}, "div": {"tn": "12155551213"}, "iat": 1 + i, "orig": orig}
+        for i in range(n)
+    ]
+    outermost = {
+        "dest": {"tn": ["12155551214"]},
+        "div": {"tn": "12155551213"},
+        "iat": 1,
+        "orig": orig,
+    }
+    original = {"dest": {"tn": ["12155551213"]}, "iat": 1, "orig": orig}
+    return [*mids, outermost, original]
+
+
+def test_link_chains_has_a_budget_and_refuses_loudly():
+    """Round 12 review C1 finding 3: n mutually referring divs gave n! chains (n=8: 109,601)."""
+    started = time.monotonic()
+    with pytest.raises(ChainError, match="budget"):
+        link_chains(mutual_divs(8))
+    assert time.monotonic() - started < 2
+    # a small honest request is far inside the budget
+    assert len(link_chains(mutual_divs(0))) == 1
+    # the budgets are parameters, and the refusal names the one that ran out
+    with pytest.raises(ChainError, match="paths"):
+        link_chains(mutual_divs(2), max_paths=1)
+    with pytest.raises(ChainError, match="nodes"):
+        link_chains(mutual_divs(2), max_nodes=2)
+    with pytest.raises(ChainError, match="passports"):
+        link_chains(mutual_divs(2), max_passports=3)
+
+
+def test_link_chains_refuses_a_malformed_claims_set_with_its_own_error():
+    """Round 12 review C1 finding 4: ``div`` of any JSON value reached ``div._holds``."""
+    good = {"dest": {"tn": ["12155551214"]}, "div": {"tn": "12155551213"}, "iat": 1}
+    good["orig"] = {"tn": "12155551212"}
+    for bad_div in ("abc", {}, 5, ["tn"], {"tn": 5}, {"tn": "1", "uri": "sip:a@b"}):
+        with pytest.raises(ChainError, match="malformed"):
+            link_chains([ORIGINAL, good | {"div": bad_div}])
+    with pytest.raises(ChainError, match="malformed"):
+        link_chains([ORIGINAL, good | {"dest": "x"}])
+    with pytest.raises(ChainError, match="malformed"):
+        link_chains([ORIGINAL | {"orig": 5}, good])
 
 
 def test_rfc8946_example_findings():

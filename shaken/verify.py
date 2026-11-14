@@ -13,7 +13,9 @@ and ``skip_authority`` turn each off, and ``Verified.checks_skipped`` records wh
 ``verify_div_chains`` and ``verify_div_o`` apply RFC 8946 sec. 4.2 steps 1 to 5 (and sec. 5.1 for
 the nested ``opt`` of "div-o") on top of that. The credential for each token comes from a caller
 supplied function, because fetching ``x5u`` is the network's and the trust anchors are the owner's
-decision (ROADMAP.md); nothing here reads a store or opens a socket.
+decision (ROADMAP.md); nothing here reads a store or opens a socket. The div verifiers verify every
+token before linking any (a bounded number of them), and hold the innermost signer to its own
+``orig`` as well as the outermost to the ``div`` identity.
 
 What is not done here: the comparison of ``orig`` and ``dest`` with the SIP ``From`` and ``To``
 (``verify.binding``), the compact form, and the ``attest`` policy. ``verify_request``, which would
@@ -40,7 +42,7 @@ import pkix.validity
 
 from . import claimconstraints, passport, tnauth
 from .credentials import ChainResult, CredentialError, signer_verifier, validate_chain
-from .div import PPT_DIV_O, DivChain, link_chains
+from .div import MAX_PASSPORTS, PPT_DIV, PPT_DIV_O, ChainError, DivChain, link_chains
 from .jws import JwsError, b64url_decode
 
 if TYPE_CHECKING:
@@ -99,6 +101,8 @@ class Policy:
     innermost_freshness: int | None = None
     check_innermost: bool = True
     supported_ppt: frozenset[str] = frozenset({"shaken", "div", "div-o"})
+    absent_permitted_claim_invalid: bool = False
+    """The owner's choice on RFC 8226 sec. 8's two readings (``claimconstraints.check_claims``)."""
 
     def __post_init__(self) -> None:
         for window in (self.freshness, self.innermost_freshness):
@@ -248,7 +252,11 @@ def verify_passport(
         constraints = claimconstraints.from_certificate(chain.path[0])
     except claimconstraints.ClaimConstraintsError as error:
         raise VerificationError(f"the signer's claim constraints are malformed: {error}") from error
-    problems = claimconstraints.check_claims(constraints, parsed.payload)
+    problems = claimconstraints.check_claims(
+        constraints,
+        parsed.payload,
+        absent_permitted_claim_invalid=policy.absent_permitted_claim_invalid,
+    )
     if problems:
         raise VerificationError("the claims break the certificate's constraints", problems)
     skipped: list[str] = []
@@ -312,10 +320,20 @@ def check_originator(verified: Verified, originator: tuple[str, str]) -> None:
         raise VerificationError(
             "the token's orig is not the originating identity of the call (RFC 8224 sec. 6.2.4)"
         )
-    check_tn_authority(verified.signer, originator)
+    check_tn_authority(verified.signer, originator, ca_certificates=_ca_certificates(verified))
 
 
-def check_tn_authority(signer: Certificate, identifier: tuple[str, str]) -> None:
+def _ca_certificates(verified: Verified) -> tuple[Certificate, ...]:
+    """The certificates above the signer in its accepted path, and the trust anchor itself."""
+    return (*verified.chain.path[1:], verified.chain.anchor)
+
+
+def check_tn_authority(
+    signer: Certificate,
+    identifier: tuple[str, str],
+    *,
+    ca_certificates: Sequence[Certificate] = (),
+) -> None:
     """Refuse unless ``signer``'s TN Authorization List authorises ``identifier`` (RFC 8226 sec. 9).
 
     ``identifier`` is ``("tn", digits)`` or ``("uri", text)``. Only a telephone number can be
@@ -323,12 +341,40 @@ def check_tn_authority(signer: Certificate, identifier: tuple[str, str]) -> None
     certificate with no list, a number the list does not cover, and a number whose answer depends
     on a Service Provider Code registry this package does not have (``tnauth.covers`` returns
     ``None``). Call it after chain validation.
+
+    ``ca_certificates`` are the other certificates of the accepted path, the intermediates and the
+    trust anchor (``Verified.chain.path[1:]`` and ``.anchor``; ``verify_passport`` and the div
+    verifiers pass them). RFC 8226 sec. 9: "In a CA certificate, the TN Authorization List limits
+    the set of TNs for certification paths that include this certificate." So each of them that
+    carries a list must cover the number too; one without a list is unrestricted, and one whose
+    answer needs a Service Provider Code registry, or whose list is malformed, refuses. Called
+    without them the check covers the signer's own list only, which is not the whole rule.
     """
     kind, value = identifier
     if kind != "tn":
         raise VerificationError(
             f"authority over a {kind!r} identifier cannot be shown by a TNAuthList"
         )
+    for ca in ca_certificates:
+        try:
+            ca_entries = tnauth.from_certificate(ca)
+        except tnauth.TNAuthListError as error:
+            raise VerificationError(
+                f"the TNAuthList of a CA certificate in the path is malformed: {error}"
+            ) from error
+        if ca_entries is None:
+            continue
+        ca_answer = tnauth.covers(ca_entries, value)
+        if ca_answer is None:
+            raise VerificationError(
+                "the TNAuthList of a CA certificate in the path holds a Service Provider Code, "
+                "which needs a registry"
+            )
+        if not ca_answer:
+            raise VerificationError(
+                f"the TNAuthList of a CA certificate in the path does not cover {value} "
+                "(RFC 8226 sec. 9)"
+            )
     try:
         entries = tnauth.from_certificate(signer)
     except tnauth.TNAuthListError as error:
@@ -349,12 +395,14 @@ class DivVerdict:
     """The outcome for one chain: its claims sets (outermost first), whether it verified and why not.
 
     ``ok`` is true only when every check of RFC 8946 sec. 4.2 steps 1 to 5 passed; ``reasons`` is
-    then empty. A failed chain lists every reason found, not only the first.
+    then empty. A failed chain lists every reason found, not only the first. ``checks_skipped``
+    names a check the caller turned off (``skip_originator``) on a chain that is ``ok`` without it.
     """
 
     claims: tuple[Mapping[str, Any], ...]
     ok: bool
     reasons: tuple[str, ...]
+    checks_skipped: tuple[str, ...] = ()
 
 
 def _div_identity(claims: Mapping[str, Any]) -> tuple[str, str]:
@@ -384,9 +432,12 @@ def _judge(
     call_target: tuple[str, str],
     at: datetime.datetime,
     policy: Policy,
+    originator: tuple[str, str] | None,
+    skip_originator: bool,
 ) -> DivVerdict:
     """Steps 1 to 5 of RFC 8946 sec. 4.2 over a chain whose members are already verified or failed."""
     reasons: list[str] = []
+    skipped: list[str] = []
     outermost, innermost = claims[0], claims[-1]
     # step 1: the outermost dest against the target of the call
     if not _dest_holds(outermost["dest"], call_target):
@@ -399,12 +450,17 @@ def _judge(
     first = verified[0]
     if isinstance(first, Verified):
         try:
-            check_tn_authority(first.signer, _div_identity(outermost))
+            check_tn_authority(
+                first.signer, _div_identity(outermost), ca_certificates=_ca_certificates(first)
+            )
         except VerificationError as error:
             reasons.append(f"step 2: {error}")
     # step 3: one orig through the whole chain
     if any(member["orig"] != innermost["orig"] for member in claims):
         reasons.append("step 3: the orig differs between members of the chain")
+    # step 3, last sentence: the relationship of orig to the SIP-level signalling, RFC 8224 sec.
+    # 6.2 Step 2 (the originator) and Step 3 (the signer's authority over it), as for one token
+    _judge_originator(innermost, verified[-1], originator, skip_originator, reasons, skipped)
     # step 4: freshness of the outermost (MUST) and the innermost (RECOMMENDED)
     try:
         _check_fresh(outermost["iat"], at, policy.freshness, "outermost")
@@ -418,7 +474,54 @@ def _judge(
             _check_fresh(innermost["iat"], at, window, "innermost")
         except VerificationError as error:
             reasons.append(f"step 4: {error}")
-    return DivVerdict(claims, not reasons, tuple(reasons))
+    return DivVerdict(claims, not reasons, tuple(reasons), tuple(skipped))
+
+
+def _judge_originator(
+    innermost: Mapping[str, Any],
+    outcome: Verified | VerificationError,
+    originator: tuple[str, str] | None,
+    skip_originator: bool,
+    reasons: list[str],
+    skipped: list[str],
+) -> None:
+    """The innermost token: is its ``orig`` the call's originator, and may its signer speak for it.
+
+    Round 12 review C1 finding 1: the verdicts used to check the authority of the outermost signer
+    over the ``div`` identity and nothing about the innermost one, so a provider with any valid STI
+    credential could carry a victim's number in an inner token. The signer's authority over the
+    ``orig`` it signed is always checked; ``skip_originator`` skips only the comparison with the
+    identity the caller derived from the SIP request.
+    """
+    if "div" in innermost:
+        reasons.append(
+            "step 3: the chain does not end in a PASSporT without a div claim (sec. 4.2 para 2)"
+        )
+        return
+    kind, value = next(iter(innermost["orig"].items()))
+    if originator is not None:
+        if originator != (kind, value):
+            reasons.append(
+                "step 3: the innermost orig is not the originating identity of the call "
+                "(RFC 8224 sec. 6.2.4)"
+            )
+    elif skip_originator:
+        skipped.append(
+            "the innermost orig was not compared with the originating identity of the call "
+            "(RFC 8946 sec. 4.2 step 3, RFC 8224 sec. 6.2 Step 2)"
+        )
+    else:
+        reasons.append(
+            "step 3: the originating identity of the call was not given: pass originator=('tn', "
+            "number) from the SIP request, or skip_originator=True to decide it elsewhere"
+        )
+    if isinstance(outcome, Verified):
+        try:
+            check_tn_authority(
+                outcome.signer, (kind, value), ca_certificates=_ca_certificates(outcome)
+            )
+        except VerificationError as error:
+            reasons.append(f"step 3: the innermost signer has no authority over its orig: {error}")
 
 
 def verify_div_chains(
@@ -430,56 +533,91 @@ def verify_div_chains(
     *,
     policy: Policy | None = None,
     inputs: pkix.result.PathInputs | None = None,
+    originator: tuple[str, str] | None = None,
+    skip_originator: bool = False,
+    max_tokens: int = MAX_PASSPORTS,
 ) -> tuple[DivVerdict, ...]:
     """Verify the "div" PASSporTs among ``tokens`` (every Identity header of a request), RFC 8946 sec. 4.2.
 
-    The tokens are linked into chains (``div.link_chains``); each chain gets one ``DivVerdict``:
-    the outermost ``dest`` must hold ``call_target`` (step 1), the outermost signer must have
-    authority over the ``div`` identity (step 2, by TNAuthList), every member must share the
-    ``orig`` (step 3), the outermost ``iat`` must be fresh and the innermost one too unless the
-    policy turns that RECOMMENDED check off (step 4), and every member's signature, chain and claim
-    constraints must verify (step 5). Tokens with a ``ppt`` the policy does not support are left
-    out before linking, so a "div" that referred to one cannot complete a chain.
+    Every token is verified first (signature, chain, claim constraints), and only the tokens that
+    verified are linked into chains (``div.link_chains``), so tokens with garbage signatures cannot
+    make the enumeration large (round 12 review C1 finding 3). At most ``max_tokens`` are taken, and
+    the linking has its own budget; both refuse loudly with ``ChainError``. Each chain gets one
+    ``DivVerdict``: the outermost ``dest`` must hold ``call_target`` (step 1), the outermost signer
+    must have authority over the ``div`` identity (step 2, by TNAuthList, the CA certificates of
+    its path included), every member must share the ``orig`` (step 3), the outermost ``iat`` must
+    be fresh and the innermost one too unless the policy turns that RECOMMENDED check off
+    (step 4), and every member's signature must have verified (step 5). Tokens with a ``ppt`` the
+    policy does not support are left out before linking, so a "div" that referred to one cannot
+    complete a chain.
+
+    ``originator`` is the originating identity the caller derived from the SIP request, as
+    ``("tn", number)``: the last sentence of step 3 asks that the innermost ``orig`` be validated
+    against the signalling "per the guidance in [RFC8224], Section 6.2, Step 2". The innermost
+    ``orig`` must equal it, and the innermost signer's TNAuthList (and its CA certificates') must
+    cover that ``orig`` (RFC 8224 sec. 6.2 Step 3, RFC 8226 sec. 9), always. Without ``originator``
+    a chain is not ``ok`` unless ``skip_originator=True`` says the caller compares it elsewhere,
+    which skips the comparison only and is named in ``DivVerdict.checks_skipped``.
 
     Raises:
         div.ChainError: no complete chain can be built (sec. 4.2 para 2: "div" validation cannot
-            complete; the caller may still ``verify_passport`` the non-"div" tokens).
+            complete; the caller may still ``verify_passport`` the non-"div" tokens), or a budget
+            ran out. When tokens were left out because they did not verify, the message names them.
         VerificationError: a token is not a PASSporT at all.
     """
     policy = policy or Policy()
+    if len(tokens) > max_tokens:
+        raise ChainError(f"{len(tokens)} tokens is over the budget of {max_tokens} tokens")
     kept = [t for t in tokens if (_ppt_of(t) is None or _ppt_of(t) in policy.supported_ppt)]
     try:
         parsed = [passport.parse(t, supported_ppt=policy.supported_ppt) for t in kept]
     except passport.PassportError as error:
         raise VerificationError(str(error)) from error
-    chains: tuple[DivChain, ...] = link_chains([p.payload for p in parsed])
-    position = {id(p.payload): i for i, p in enumerate(parsed)}
-    cache: dict[int, Verified | VerificationError] = {}
-
-    def check(index: int) -> Verified | VerificationError:
-        if index not in cache:
-            try:
-                cache[index] = verify_passport(
-                    kept[index],
+    outcomes: list[Verified | VerificationError] = []
+    for token in kept:
+        try:
+            outcomes.append(
+                verify_passport(
+                    token,
                     credentials,
                     anchors,
                     at,
                     policy=policy,
                     skip_freshness=True,  # step 4 is _judge's, with the innermost window
-                    skip_authority=True,  # step 2 is _judge's, over the div identity
+                    skip_authority=True,  # steps 2 and 3 are _judge's, over the div identity and orig
                     inputs=inputs,
                 )
-            except VerificationError as error:
-                cache[index] = error
-        return cache[index]
-
+            )
+        except VerificationError as error:
+            outcomes.append(error)
+    good = [i for i, outcome in enumerate(outcomes) if isinstance(outcome, Verified)]
+    try:
+        chains: tuple[DivChain, ...] = link_chains(
+            [parsed[i].payload for i in good], max_passports=max_tokens
+        )
+    except ChainError as error:
+        failed = [
+            f"token {i}: {outcome}"
+            for i, outcome in enumerate(outcomes)
+            if isinstance(outcome, VerificationError)
+        ]
+        if failed:
+            raise ChainError(
+                f"{error}; {len(failed)} token(s) did not verify and were left out ("
+                + "; ".join(failed)
+                + ")"
+            ) from error
+        raise
+    position = {id(parsed[i].payload): i for i in good}
     return tuple(
         _judge(
             chain.claims,
-            [check(position[id(member)]) for member in chain.claims],
+            [outcomes[position[id(member)]] for member in chain.claims],
             call_target,
             at,
             policy,
+            originator,
+            skip_originator,
         )
         for chain in chains
     )
@@ -494,6 +632,8 @@ def verify_div_o(
     *,
     policy: Policy | None = None,
     inputs: pkix.result.PathInputs | None = None,
+    originator: tuple[str, str] | None = None,
+    skip_originator: bool = False,
 ) -> DivVerdict:
     """Verify a "div-o" PASSporT and the PASSporTs nested in its ``opt`` claim (RFC 8946 sec. 5.1).
 
@@ -501,8 +641,9 @@ def verify_div_o(
     (sec. 5.1 para 3), and for each nested token its ``dest`` must hold the ``div`` identity of the
     token that encloses it and its ``orig`` must equal the enclosing one. Nested "div-o" tokens
     are followed through their own ``opt``, down to a token without one. The outermost signer's
-    authority over its ``div`` identity is checked as in step 2; the nested signers' is not, since
-    sec. 4.2 asks for the outermost only.
+    authority over its ``div`` identity is checked as in step 2; the other nested signers' is not,
+    since sec. 4.2 asks for the outermost only, except the innermost's authority over its ``orig``
+    and its comparison with ``originator``, exactly as in ``verify_div_chains``.
 
     Raises:
         VerificationError: the outer token is not a "div-o" PASSporT, or is malformed.
@@ -535,6 +676,11 @@ def verify_div_o(
         payload = verified.token.payload
         if depth == 0 and (verified.token.ppt != PPT_DIV_O or "div" not in payload):
             raise VerificationError('the outer token is not a "div-o" PASSporT (RFC 8946 sec. 5)')
+        if "div" in payload and verified.token.ppt not in {PPT_DIV, PPT_DIV_O}:
+            # a "shaken" token with a div claim has no div shape to read: stop, and say so
+            structure.append(f"sec. 5.1: nested token {depth} carries a div claim but is not div")
+            outcomes.append(verified)
+            break
         if claims:
             enclosing = claims[-1]
             if payload["orig"] != enclosing["orig"]:
@@ -551,14 +697,22 @@ def verify_div_o(
         structure.append("sec. 5.1: the opt nesting is deeper than the bound")
     if not claims:
         return DivVerdict((), False, tuple(f"step 5: {outcome}" for outcome in outcomes))
-    verdict = _judge(tuple(claims), outcomes[: len(claims)], call_target, at, policy)
+    verdict = _judge(
+        tuple(claims),
+        outcomes[: len(claims)],
+        call_target,
+        at,
+        policy,
+        originator,
+        skip_originator,
+    )
     extra = [
         f"step 5: the token nested at depth {len(claims)} does not verify: {outcome}"
         for outcome in outcomes[len(claims) :]
         if isinstance(outcome, VerificationError)
     ]
     reasons = (*verdict.reasons, *structure, *extra)
-    return DivVerdict(verdict.claims, not reasons, tuple(reasons))
+    return DivVerdict(verdict.claims, not reasons, tuple(reasons), verdict.checks_skipped)
 
 
 def verify_request(headers: Headers, store: TrustStore) -> Verification:

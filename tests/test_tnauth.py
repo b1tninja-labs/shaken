@@ -147,6 +147,19 @@ def test_covers():
     assert tnauth.covers(entries, "12155551213") is False
 
 
+def test_covers_takes_ascii_digits_only():
+    """Round 12 review C1 finding 11: ``str.isdigit`` accepts Arabic-Indic digits and superscripts."""
+    entries = (TelephoneNumberRange("2000", 50),)
+    assert tnauth.covers(entries, "2025") is True
+    arabic_indic = "".join(chr(0x0660 + int(d)) for d in "2025")
+    fullwidth = "".join(chr(0xFF10 + int(d)) for d in "2025")
+    superscript_two = chr(0x00B2) + "000"  # isdigit() is true, int() raises
+    assert arabic_indic.isdigit()
+    assert tnauth.covers(entries, arabic_indic) is False
+    assert tnauth.covers(entries, superscript_two) is False
+    assert tnauth.covers(entries, fullwidth) is False
+
+
 def test_covers_reports_when_an_spc_makes_the_answer_unknowable_here():
     entries = (ServiceProviderCode("1234"), TelephoneNumber("12155551212"))
     assert tnauth.covers(entries, "12155551212") is True
