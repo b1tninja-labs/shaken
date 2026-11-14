@@ -54,6 +54,7 @@ __all__ = [
     "VerificationError",
     "Verified",
     "check_date_freshness",
+    "check_originator",
     "check_tn_authority",
     "verify_div_chains",
     "verify_div_o",
@@ -193,6 +194,7 @@ def verify_passport(
     *,
     policy: Policy | None = None,
     max_age: int | None = None,
+    originator: tuple[str, str] | None = None,
 ) -> Verified:
     """Verify one full-form PASSporT as of ``at`` (RFC 8224 sec. 6.2 Steps 1, 3, 4, 5; RFC 8226 sec. 8).
 
@@ -201,6 +203,12 @@ def verify_passport(
     then check freshness when ``max_age`` seconds is given. The constraints are applied only after
     the chain was accepted, so a certificate nobody trusts never decides anything. A certificate
     carrying both RFC 8226 and RFC 9118 constraints is held to both (PORTFOLIO.md sec. 9 item 15).
+
+    ``originator`` is the originating identity the caller derived from the SIP signalling, as
+    ``("tn", canonical number)`` (RFC 8224 sec. 6.2 Step 2, never the token's own ``orig``). When
+    given, :func:`check_originator` runs after the chain and the signature were accepted: the token
+    must name that identity and its signer must hold authority over it. It applies to a "shaken"
+    token only.
 
     Raises:
         VerificationError: any step failed; ``reasons`` lists constraint violations.
@@ -222,7 +230,51 @@ def verify_passport(
         raise VerificationError("the claims break the certificate's constraints", problems)
     if max_age is not None:
         _check_fresh(parsed.payload["iat"], at, max_age, "token")
-    return Verified(parsed, chain, len(constraints))
+    verified = Verified(parsed, chain, len(constraints))
+    if originator is not None:
+        check_originator(verified, originator)
+    return verified
+
+
+def check_originator(verified: Verified, originator: tuple[str, str]) -> None:
+    """Hold a verified "shaken" token to the originating identity of the call (RFC 8224 sec. 6.2.4, RFC 8226 sec. 9).
+
+    ``originator`` is ``("tn", number)``: the number the caller took from the SIP request and
+    canonicalised (``numbers.canonicalize_tn``). RFC 8224 sec. 6.2.4 says a verifier "MUST NOT treat
+    the value in the "orig" of a full-form PASSporT as the originating identity of the call", so two
+    things are checked, in this order, and the first failure ends the call:
+
+    * the token's ``orig`` is that identity (a token about another number is a cut-and-paste of
+      someone else's signature, which the signature check alone would not catch for a full form
+      whose caller recomputes nothing); and
+    * the signer certificate's TNAuthList covers it (``check_tn_authority``), so the service
+      provider that signed was entitled to speak for the number.
+
+    This is the part of the originator check that needs no SIP model; the extraction of the number
+    from ``From`` or ``P-Asserted-Identity`` is the caller's (``verify_request``, still pending).
+    Only a telephone number has an authority a TNAuthList can show, so a URI originator is refused,
+    and so is any token that is not a "shaken" PASSporT (the "div" identity has its own check in
+    ``verify_div_chains``).
+
+    Raises:
+        VerificationError: the token is not "shaken", the originator is not a telephone number, the
+            token names another originator, or the signer lacks authority over it.
+    """
+    kind, value = originator
+    if verified.token.ppt != "shaken":
+        raise VerificationError(
+            f"the originator check applies to a shaken PASSporT, this one is {verified.token.ppt!r}"
+        )
+    if kind != "tn":
+        raise VerificationError(
+            f"authority over a {kind!r} originator cannot be shown by a TNAuthList"
+        )
+    claimed = verified.token.payload["orig"]
+    if claimed.get("tn") != value:
+        raise VerificationError(
+            "the token's orig is not the originating identity of the call (RFC 8224 sec. 6.2.4)"
+        )
+    check_tn_authority(verified.signer, originator)
 
 
 def check_tn_authority(signer: Certificate, identifier: tuple[str, str]) -> None:

@@ -42,7 +42,7 @@ DIV_TOKEN = (
 )
 OPT_TOKEN = (
     "eyJhbGciOiJFUzI1NiIsInR5cCI6InBhc3Nwb3J0IiwieDV1IjoiaHR0cHM6Ly93d3cuZXhhbXBsZS5jb20vY2VydC5jZXIifQ."
-    "eyJkZXN0Ijp7InRuIjpbIjEyMTU1NTUxMjEzIl19LCJpYXQiOjE0NDMyMDgzNDUsIm9yaWciOnsidG4iOiIxMjE1NTUxMjEyIn19."
+    "eyJkZXN0Ijp7InRuIjpbIjEyMTU1NTUxMjEzIl19LCJpYXQiOjE0NDMyMDgzNDUsIm9yaWciOnsidG4iOiIxMjE1NTU1MTIxMiJ9fQ."
     "1bEzkzcNbKvgz4QoMx0_DJ2T8qFMDC1sPqHPXl1WvbauzRJRvYlZqQ0qgGTlS8tJ_wXjVe07Z3wvDrdApHhhYw"
 )
 
@@ -152,6 +152,14 @@ def test_rfc8946_example_findings():
     # the div token's signature does verify under the Appendix A key, typo included
     verifier = Es256Verifier.from_pem(APPENDIX_A_PUBLIC_KEY)
     passport.verify(DIV_TOKEN, verifier, supported_ppt=frozenset({"div"}))
-    # the sec. 5 "opt" token (the original PASSporT) does not verify under that key
-    with pytest.raises(passport.InvalidSignature):
-        passport.verify(OPT_TOKEN, verifier, supported_ppt=frozenset({None}))
+    # the sec. 5 "opt" token (the original PASSporT) also verifies under that key; an earlier
+    # copy dropped one digit of orig.tn (10 digits) and so failed, which was an artefact
+    passport.verify(OPT_TOKEN, verifier, supported_ppt=frozenset({None}))
+    assert b64(OPT_TOKEN.split(".")[1])["orig"] == {"tn": "12155551212"}
+    # sec. 5: the outer token of the printed Identity header has "dest" as a string, not an
+    # array, and the same 12-digit "div" value (payload text up to the start of "opt")
+    outer = base64.urlsafe_b64decode(
+        "eyJkZXN0Ijp7InRuIjoiMTIxNTU1NTEyMTQifSwiZGl2Ijp7InRuIjoiMTIxNTU1NTUxMjEzIn0sImlhdCI6MTQ0MzIwODM0NSwib3B0Ijoi"
+    )
+    assert b'"dest":{"tn":"12155551214"}' in outer
+    assert b'"div":{"tn":"121555551213"}' in outer

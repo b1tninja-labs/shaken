@@ -71,7 +71,7 @@ include = ["/shaken/", "/tests/", "/docs/", "/README.md", "/ROADMAP.md", "/CHANG
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = [".", "../asn1core", "../pkix", "../sigwire"]
+pythonpath = [".", "../asn1core", "../idnawire", "../pkix", "../sigwire"]
 asyncio_mode = "auto"
 addopts = "-ra"
 

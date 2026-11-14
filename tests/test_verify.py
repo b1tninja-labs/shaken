@@ -31,6 +31,7 @@ from shaken.verify import (
     Policy,
     VerificationError,
     check_date_freshness,
+    check_originator,
     check_tn_authority,
     verify_div_chains,
     verify_div_o,
@@ -244,6 +245,43 @@ def test_tn_authority():
     assert spc.cert is not None
     with pytest.raises(VerificationError, match="Service Provider Code"):
         check_tn_authority(spc_cert, ("tn", FIRST))
+
+
+def test_originator_authority_is_held_to_the_number_from_the_signalling():
+    """RFC 8224 sec. 6.2.4 and RFC 8226 sec. 9: the originating identity comes from the request."""
+    origin = Party("origin", [ORIG])
+    token = shaken_token(origin)
+    credentials = resolver(origin)
+    verified = verify_passport(token, credentials, (ROOT,), AT, originator=("tn", ORIG))
+    assert verified.token.payload["orig"] == {"tn": ORIG}
+    check_originator(verified, ("tn", ORIG))
+    # a call whose signalling names another number is not this token's call, whoever signed it
+    with pytest.raises(VerificationError, match="not the originating identity"):
+        verify_passport(token, credentials, (ROOT,), AT, originator=("tn", SECOND))
+    # a signer with a list that does not cover the number is not entitled to sign for it
+    impostor = Party("impostor", [FIRST])
+    with pytest.raises(VerificationError, match="does not cover"):
+        verify_passport(
+            shaken_token(impostor), resolver(impostor), (ROOT,), AT, originator=("tn", ORIG)
+        )
+    # no list at all, a URI, and a token that is not a shaken one are refused, never passed
+    bare = Party("bare", [], tn_authority=False)
+    with pytest.raises(VerificationError, match="no TNAuthList"):
+        verify_passport(shaken_token(bare), resolver(bare), (ROOT,), AT, originator=("tn", ORIG))
+    with pytest.raises(VerificationError, match="'uri'"):
+        verify_passport(token, credentials, (ROOT,), AT, originator=("uri", "sip:a@example.net"))
+    diverting = Party("diverting", [FIRST])
+    with pytest.raises(VerificationError, match="applies to a shaken PASSporT"):
+        verify_passport(
+            div_token(diverting, SECOND, FIRST), resolver(diverting), (ROOT,), AT,
+            originator=("tn", ORIG),
+        )  # fmt: skip
+    # the authority is only consulted after the chain was accepted: an untrusted root fails first
+    with pytest.raises(VerificationError) as untrusted:
+        verify_passport(token, credentials, (OTHER_ROOT,), AT, originator=("tn", ORIG))
+    assert "originat" not in str(untrusted.value)
+    # without an originator nothing changes
+    assert verify_passport(shaken_token(impostor), resolver(impostor), (ROOT,), AT).token.ppt
 
 
 # --- diverted calls ----------------------------------------------------------------------------
