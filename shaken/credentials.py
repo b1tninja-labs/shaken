@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import pkix
+import pkix.chain
+import pkix.errors
 import pkix.result
 import pkix.validity
 from asn1core import names_equal, pem
@@ -190,11 +192,22 @@ def _locate(
     at: datetime.datetime,
     inputs: pkix.result.PathInputs | None,
 ) -> tuple[list[Certificate], Certificate]:
-    """The path and anchor ``pkix.validate`` accepted: its first candidate that walks valid."""
-    for path in pkix.candidates(signer, intermediates, [t.issuer for t in trust]):
-        for pinned, certificate in zip(trust, anchors, strict=True):
-            if names_equal(pinned.issuer, path[-1].issuer) and (
-                pkix.result.path_walk(path, pinned, at, inputs).valid
-            ):
-                return path, certificate
+    """The path and anchor ``pkix.validate`` accepted: its first candidate that walks valid.
+
+    The search runs under the bounds ``pkix.validate`` used (``PathInputs.search_limits``), lazily
+    and in the same order, so it stops at the same path; a bound that is hit anyway is
+    ``CredentialError``, never pkix's own ``PathSearchLimit``.
+    """
+    limits = inputs.search_limits if inputs is not None else pkix.chain.DEFAULT_LIMITS
+    try:
+        for path in pkix.chain.iter_candidates(
+            signer, intermediates, [t.issuer for t in trust], limits=limits
+        ):
+            for pinned, certificate in zip(trust, anchors, strict=True):
+                if names_equal(pinned.issuer, path[-1].issuer) and (
+                    pkix.result.path_walk(path, pinned, at, inputs).valid
+                ):
+                    return path, certificate
+    except pkix.errors.PkixError as error:
+        raise CredentialError(f"the validated path could not be found again: {error}") from error
     raise CredentialError("pkix accepted a path that cannot be found again")  # pragma: no cover

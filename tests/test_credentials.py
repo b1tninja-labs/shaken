@@ -222,3 +222,45 @@ def test_the_waiver_accepts_it_and_reports_revocation_unchecked():
 def test_a_checker_makes_the_chain_checked():
     result = validate_chain(SIGNER, (MID,), (ROOT,), NOW)
     assert result.revocation_checked is True
+
+
+# --- round 14 C1 finding 7: the search bounds the caller set are the ones used to find the path ----
+
+
+def _pool_of_same_named_issuers(count):
+    """``count`` intermediates sharing one subject name; only the last is the signer's real issuer."""
+    decoys = [
+        mint("STI Intermediate", "STI Root", key(), ROOT_KEY, ca=True) for _ in range(count - 1)
+    ]
+    return (*decoys, MID)
+
+
+def test_search_limits_of_the_caller_reach_the_path_lookup():
+    """``pkix.validate`` honoured ``PathInputs.search_limits`` and ``_locate`` did not: more than
+    100 candidate paths, a raised ``max_paths`` and a valid path, and ``PathSearchLimit`` escaped."""
+    pool = _pool_of_same_named_issuers(150)
+    raised = pkix.result.PathInputs(
+        revocation=_good, search_limits=pkix.chain.Limits(max_paths=1000, max_nodes=100_000)
+    )
+    result = _validate_chain(SIGNER, pool, (ROOT,), NOW, raised)
+    assert result.path == (SIGNER, MID)
+
+
+def test_a_search_limit_is_the_librarys_own_refusal():
+    """Under a tight bound pkix says it could not decide; the caller sees ``CredentialError``."""
+    pool = _pool_of_same_named_issuers(150)
+    tight = pkix.result.PathInputs(revocation=_good, search_limits=pkix.chain.Limits(max_paths=2))
+    with pytest.raises(CredentialError):
+        _validate_chain(SIGNER, pool, (ROOT,), NOW, tight)
+
+
+def test_the_path_lookup_turns_a_search_limit_into_a_credential_error(monkeypatch):
+    """The lookup after a validated chain must not let pkix's own error type through."""
+    from shaken import credentials
+
+    def exhausted(*args, **kwargs):
+        raise pkix.errors.PathSearchLimit("max_paths", 1)
+
+    monkeypatch.setattr(credentials.pkix.chain, "iter_candidates", exhausted)
+    with pytest.raises(CredentialError):
+        _validate_chain(SIGNER, (MID,), (ROOT,), NOW, CHECKED)
