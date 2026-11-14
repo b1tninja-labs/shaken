@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import datetime
 
+import pkix.result
+import pkix.revocation
 import pytest
 from asn1core.cert import parse_certificate
 from cryptography import x509
@@ -33,9 +35,15 @@ from shaken.verify import (
     check_date_freshness,
     check_originator,
     check_tn_authority,
-    verify_div_chains,
-    verify_div_o,
-    verify_passport,
+)
+from shaken.verify import (
+    verify_div_chains as _verify_div_chains,
+)
+from shaken.verify import (
+    verify_div_o as _verify_div_o,
+)
+from shaken.verify import (
+    verify_passport as _verify_passport,
 )
 
 AT = datetime.datetime(2026, 6, 1, 12, 0, tzinfo=datetime.UTC)
@@ -45,6 +53,30 @@ FIRST = "12155551213"  # the called number the first retargeting entity diverts 
 SECOND = "12155551214"  # where the call goes next
 THIRD = "12155551215"
 ORIGID = "123e4567-e89b-12d3-a456-426655440000"
+
+
+def _good(request):
+    """A revocation checker that answers "good": a test double, so these tests are about the token."""
+    return pkix.revocation.RevocationAnswer("good", "test double")
+
+
+CHECKED = pkix.result.PathInputs(revocation=_good)
+WAIVED = pkix.result.PathInputs(allow_unchecked_revocation=True)
+
+
+def verify_passport(*args, **kwargs):
+    kwargs.setdefault("inputs", CHECKED)
+    return _verify_passport(*args, **kwargs)
+
+
+def verify_div_chains(*args, **kwargs):
+    kwargs.setdefault("inputs", CHECKED)
+    return _verify_div_chains(*args, **kwargs)
+
+
+def verify_div_o(*args, **kwargs):
+    kwargs.setdefault("inputs", CHECKED)
+    return _verify_div_o(*args, **kwargs)
 
 
 def tlv(tag: int, content: bytes) -> bytes:
@@ -140,9 +172,28 @@ def shaken_token(party, *, iat=NOW, attest="A", dest=FIRST):
     return passport.create(claims, shaken_header(party.x5u), party.signer)
 
 
+def test_the_default_refuses_a_chain_whose_revocation_is_not_checked():
+    origin = Party("origin", [ORIG])
+    with pytest.raises(VerificationError, match=r"revocation was not checked"):
+        _verify_passport(shaken_token(origin), resolver(origin), (ROOT,), AT, skip_authority=True)
+
+
+def test_the_waiver_accepts_it_and_names_the_unchecked_revocation():
+    origin = Party("origin", [ORIG])
+    token, credentials = shaken_token(origin), resolver(origin)
+    waived = _verify_passport(token, credentials, (ROOT,), AT, skip_authority=True, inputs=WAIVED)
+    assert waived.chain.revocation_checked is False
+    assert any("revocation" in item for item in waived.checks_skipped)
+    checked = verify_passport(token, credentials, (ROOT,), AT, skip_authority=True)
+    assert checked.chain.revocation_checked is True
+    assert not any("revocation" in item for item in checked.checks_skipped)
+
+
 def test_a_valid_token_verifies_and_reports_what_stood_behind_it():
     origin = Party("origin", [ORIG])
-    verified = verify_passport(shaken_token(origin), resolver(origin), (ROOT,), AT, max_age=60)
+    verified = verify_passport(
+        shaken_token(origin), resolver(origin), (ROOT,), AT, max_age=60, skip_authority=True
+    )
     assert verified.token.payload["attest"] == "A"
     assert verified.constraints_applied == 0
     assert verified.chain.anchor.subject == ROOT.subject
@@ -156,26 +207,36 @@ def test_claim_constraints_enforced():
     no_origid = (ID_PE_EJWT_CLAIM_CONSTRAINTS, constraints(exclude=["origid"]))
     limited = Party("limited", [ORIG], extra=[only_bc])
     with pytest.raises(VerificationError, match="constraints") as caught:
-        verify_passport(shaken_token(limited, attest="A"), resolver(limited), (ROOT,), AT)
+        verify_passport(
+            shaken_token(limited, attest="A"), resolver(limited), (ROOT,), AT, skip_authority=True
+        )
     assert any("attest must be one of" in why for why in caught.value.reasons)
-    passed = verify_passport(shaken_token(limited, attest="B"), resolver(limited), (ROOT,), AT)
+    passed = verify_passport(
+        shaken_token(limited, attest="B"), resolver(limited), (ROOT,), AT, skip_authority=True
+    )
     assert passed.constraints_applied == 1
     # RFC 9118 mustExclude: the shaken claim set carries origid, so this signer cannot sign it
     excluding = Party("excluding", [ORIG], extra=[no_origid])
     with pytest.raises(VerificationError) as caught:
-        verify_passport(shaken_token(excluding), resolver(excluding), (ROOT,), AT)
+        verify_passport(
+            shaken_token(excluding), resolver(excluding), (ROOT,), AT, skip_authority=True
+        )
     assert caught.value.reasons == ("origid must not appear (mustExclude)",)
     # a certificate with both extensions is held to both: here only the second is broken
     both = Party("both", [ORIG], extra=[only_bc, no_origid])
     with pytest.raises(VerificationError) as caught:
-        verify_passport(shaken_token(both, attest="B"), resolver(both), (ROOT,), AT)
+        verify_passport(
+            shaken_token(both, attest="B"), resolver(both), (ROOT,), AT, skip_authority=True
+        )
     assert caught.value.reasons == ("origid must not appear (mustExclude)",)
     # a mustInclude of a claim the token lacks
     needs_more = Party(
         "needs", [ORIG], extra=[(ID_PE_JWT_CLAIM_CONSTRAINTS, constraints(include=["confidence"]))]
     )
     with pytest.raises(VerificationError) as caught:
-        verify_passport(shaken_token(needs_more), resolver(needs_more), (ROOT,), AT)
+        verify_passport(
+            shaken_token(needs_more), resolver(needs_more), (ROOT,), AT, skip_authority=True
+        )
     assert caught.value.reasons == ("confidence must appear (mustInclude)",)
 
 
@@ -184,7 +245,9 @@ def test_constraints_are_not_consulted_until_the_chain_is_accepted():
     excluding = (ID_PE_EJWT_CLAIM_CONSTRAINTS, constraints(exclude=["origid"]))
     stranger = Party("stranger", [ORIG], extra=[excluding], issuer=("other root", OTHER_ROOT_KEY))
     with pytest.raises(VerificationError) as caught:
-        verify_passport(shaken_token(stranger), resolver(stranger), (ROOT,), AT)
+        verify_passport(
+            shaken_token(stranger), resolver(stranger), (ROOT,), AT, skip_authority=True
+        )
     assert "constraints" not in str(caught.value)
     assert caught.value.reasons == ()
 
@@ -192,7 +255,7 @@ def test_constraints_are_not_consulted_until_the_chain_is_accepted():
 def test_malformed_claim_constraints_fail_closed():
     broken = Party("broken", [ORIG], extra=[(ID_PE_JWT_CLAIM_CONSTRAINTS, b"\x04\x00")])
     with pytest.raises(VerificationError, match="malformed"):
-        verify_passport(shaken_token(broken), resolver(broken), (ROOT,), AT)
+        verify_passport(shaken_token(broken), resolver(broken), (ROOT,), AT, skip_authority=True)
 
 
 def test_other_failures_are_refusals_not_passes():
@@ -201,17 +264,31 @@ def test_other_failures_are_refusals_not_passes():
     token = shaken_token(origin)
     forged = token[:-4] + ("AAAA" if not token.endswith("AAAA") else "BBBB")
     with pytest.raises(VerificationError):
-        verify_passport(forged, credentials, (ROOT,), AT)
+        verify_passport(forged, credentials, (ROOT,), AT, skip_authority=True)
     with pytest.raises(VerificationError):  # no anchors, no trust
-        verify_passport(token, credentials, (), AT)
+        verify_passport(token, credentials, (), AT, skip_authority=True)
     with pytest.raises(VerificationError):  # the credential resolver found nothing
-        verify_passport(token, resolver(), (ROOT,), AT)
+        verify_passport(token, resolver(), (ROOT,), AT, skip_authority=True)
     with pytest.raises(VerificationError, match=r"not valid JSON|3 dot-separated"):
-        verify_passport("not.a.token.at.all", credentials, (ROOT,), AT)
+        verify_passport("not.a.token.at.all", credentials, (ROOT,), AT, skip_authority=True)
     with pytest.raises(VerificationError, match="window"):  # stale by two minutes
-        verify_passport(shaken_token(origin, iat=NOW - 120), credentials, (ROOT,), AT, max_age=60)
+        verify_passport(
+            shaken_token(origin, iat=NOW - 120),
+            credentials,
+            (ROOT,),
+            AT,
+            max_age=60,
+            skip_authority=True,
+        )
     with pytest.raises(VerificationError, match="window"):  # from the future
-        verify_passport(shaken_token(origin, iat=NOW + 120), credentials, (ROOT,), AT, max_age=60)
+        verify_passport(
+            shaken_token(origin, iat=NOW + 120),
+            credentials,
+            (ROOT,),
+            AT,
+            max_age=60,
+            skip_authority=True,
+        )
     ppt_only_shaken = Policy(supported_ppt=frozenset({"shaken"}))
     div_party = Party("div", [FIRST])
     div_token = passport.create(
@@ -224,7 +301,9 @@ def test_other_failures_are_refusals_not_passes():
         div_party.signer,
     )
     with pytest.raises(VerificationError, match="unsupported"):
-        verify_passport(div_token, resolver(div_party), (ROOT,), AT, policy=ppt_only_shaken)
+        verify_passport(
+            div_token, resolver(div_party), (ROOT,), AT, policy=ppt_only_shaken, skip_authority=True
+        )
 
 
 def test_tn_authority():
@@ -281,7 +360,55 @@ def test_originator_authority_is_held_to_the_number_from_the_signalling():
         verify_passport(token, credentials, (OTHER_ROOT,), AT, originator=("tn", ORIG))
     assert "originat" not in str(untrusted.value)
     # without an originator nothing changes
-    assert verify_passport(shaken_token(impostor), resolver(impostor), (ROOT,), AT).token.ppt
+    assert verify_passport(
+        shaken_token(impostor), resolver(impostor), (ROOT,), AT, skip_authority=True
+    ).token.ppt
+
+
+def test_freshness_and_authority_are_on_by_default_and_skipping_is_recorded():
+    """Round 11 review C, finding 3: a verifier that checks nothing unless asked is a trap.
+
+    ``verify_passport`` once accepted a token of any age and any signer for any number unless the
+    caller passed ``max_age`` and ``originator``, and ``Verified`` did not say so.
+    """
+    origin = Party("origin", [ORIG])
+    credentials = resolver(origin)
+    stale = shaken_token(origin, iat=NOW - 3600)
+    # freshness: the Policy window (60 s) applies without ``max_age``
+    with pytest.raises(VerificationError, match="window"):
+        verify_passport(stale, credentials, (ROOT,), AT, originator=("tn", ORIG))
+    with pytest.raises(VerificationError, match="window"):
+        verify_passport(
+            shaken_token(origin, iat=NOW - 30), credentials, (ROOT,), AT,
+            policy=Policy(freshness=10), originator=("tn", ORIG),
+        )  # fmt: skip
+    assert verify_passport(  # an explicit max_age beats the policy
+        shaken_token(origin, iat=NOW - 30), credentials, (ROOT,), AT,
+        policy=Policy(freshness=10), max_age=60, originator=("tn", ORIG),
+    ).checks_skipped == ()  # fmt: skip
+    # authority: no originator and no opt-out is a refusal, not a pass
+    with pytest.raises(VerificationError, match="originator"):
+        verify_passport(shaken_token(origin), credentials, (ROOT,), AT)
+    impostor = Party("impostor", [FIRST])
+    with pytest.raises(VerificationError, match="originator"):
+        verify_passport(shaken_token(impostor), resolver(impostor), (ROOT,), AT)
+    # the opt-outs are explicit, and ``Verified`` records exactly what was skipped
+    skipped = verify_passport(
+        stale, credentials, (ROOT,), AT, skip_freshness=True, skip_authority=True
+    )
+    assert len(skipped.checks_skipped) == 2
+    assert any("freshness" in item for item in skipped.checks_skipped)
+    assert any("authority" in item for item in skipped.checks_skipped)
+    only_freshness = verify_passport(
+        stale, credentials, (ROOT,), AT, skip_freshness=True, originator=("tn", ORIG)
+    )
+    assert len(only_freshness.checks_skipped) == 1
+    assert "freshness" in only_freshness.checks_skipped[0]
+    only_authority = verify_passport(
+        shaken_token(origin), credentials, (ROOT,), AT, skip_authority=True
+    )
+    assert len(only_authority.checks_skipped) == 1
+    assert "authority" in only_authority.checks_skipped[0]
 
 
 # --- diverted calls ----------------------------------------------------------------------------

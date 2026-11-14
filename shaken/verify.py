@@ -2,11 +2,13 @@
 
 ``verify_passport`` runs, in this order, what a verification service owes one full-form token once
 the caller has found the credential: parse (an unsupported ``ppt`` is refused), validate the signer
-certificate's chain to the caller's pinned anchors (``credentials.validate_chain``), check the ES256
-signature under that certificate's key, hold the claims to the certificate's JWT Claim Constraints
-(RFC 8226 sec. 8 and RFC 9118 sec. 3, both extensions when both are present), and optionally check
-the freshness of ``iat``. Everything fails closed: any step that cannot be completed is a
-``VerificationError``, never a pass.
+certificate's chain to the caller's pinned anchors (``credentials.validate_chain``, the whole of
+RFC 5280 sec. 6.1), check the ES256 signature under that certificate's key, hold the claims to the
+certificate's JWT Claim Constraints (RFC 8226 sec. 8 and RFC 9118 sec. 3, both extensions when both
+are present), check the freshness of ``iat`` against ``Policy.freshness`` and hold the signer to the
+originating number (``originator``). Everything fails closed: any step that cannot be completed is
+a ``VerificationError``, never a pass. The last two checks are on by default; ``skip_freshness``
+and ``skip_authority`` turn each off, and ``Verified.checks_skipped`` records what was skipped.
 
 ``verify_div_chains`` and ``verify_div_o`` apply RFC 8946 sec. 4.2 steps 1 to 5 (and sec. 5.1 for
 the nested ``opt`` of "div-o") on top of that. The credential for each token comes from a caller
@@ -26,12 +28,14 @@ the future cannot be fresh.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import pkix.result
 import pkix.validity
 
 from . import claimconstraints, passport, tnauth
@@ -108,11 +112,14 @@ class Verified:
 
     ``constraints_applied`` is the number of JWT Claim Constraints extensions the claims were held
     to (0, 1 or 2). ``chain.checked`` says exactly which RFC 5280 checks stand behind the chain.
+    ``checks_skipped`` lists, in words, each check the caller turned off (``skip_freshness``,
+    ``skip_authority``); empty means the freshness and the originator authority were both checked.
     """
 
     token: passport.ParsedToken
     chain: ChainResult
     constraints_applied: int
+    checks_skipped: tuple[str, ...] = ()
 
     @property
     def signer(self) -> Certificate:
@@ -195,20 +202,36 @@ def verify_passport(
     policy: Policy | None = None,
     max_age: int | None = None,
     originator: tuple[str, str] | None = None,
+    skip_freshness: bool = False,
+    skip_authority: bool = False,
+    inputs: pkix.result.PathInputs | None = None,
 ) -> Verified:
     """Verify one full-form PASSporT as of ``at`` (RFC 8224 sec. 6.2 Steps 1, 3, 4, 5; RFC 8226 sec. 8).
 
+    ``inputs`` is the RFC 5280 sec. 6.1.1 input of the chain walk. Its default refuses every chain,
+    because revocation is neither checked nor waived: pass ``PathInputs(revocation=<checker>)``, or
+    ``PathInputs(allow_unchecked_revocation=True)`` to accept an unchecked chain, which is then
+    named in ``Verified.checks_skipped``.
+
     Order: parse, resolve the credential, validate its chain to ``anchors``, check the signature
     under the signer certificate's key, hold the claims to the certificate's claim constraints,
-    then check freshness when ``max_age`` seconds is given. The constraints are applied only after
-    the chain was accepted, so a certificate nobody trusts never decides anything. A certificate
-    carrying both RFC 8226 and RFC 9118 constraints is held to both (PORTFOLIO.md sec. 9 item 15).
+    then check freshness. The constraints are applied only after the chain was accepted, so a
+    certificate nobody trusts never decides anything. A certificate carrying both RFC 8226 and
+    RFC 9118 constraints is held to both (PORTFOLIO.md sec. 9 item 15).
+
+    Freshness (RFC 8224 sec. 6.2 Step 4) is checked by default: ``iat`` must be within ``max_age``
+    seconds of ``at``, or within ``policy.freshness`` (sixty) when ``max_age`` is not given.
+    ``skip_freshness=True`` turns it off, for a caller that checks the SIP ``Date`` itself
+    (``check_date_freshness``) or is replaying old traffic.
 
     ``originator`` is the originating identity the caller derived from the SIP signalling, as
-    ``("tn", canonical number)`` (RFC 8224 sec. 6.2 Step 2, never the token's own ``orig``). When
-    given, :func:`check_originator` runs after the chain and the signature were accepted: the token
-    must name that identity and its signer must hold authority over it. It applies to a "shaken"
-    token only.
+    ``("tn", canonical number)`` (RFC 8224 sec. 6.2 Step 2, never the token's own ``orig``).
+    :func:`check_originator` runs after the chain and the signature were accepted: the token must
+    name that identity and its signer must hold authority over it (RFC 8226 sec. 9). It applies to
+    a "shaken" token only. Without ``originator`` there is nothing to hold the signer to, so the
+    call is refused unless ``skip_authority=True`` says the caller decides authority elsewhere
+    (the ``div`` verifiers do, for the diversion identity). Every skipped check is named in
+    ``Verified.checks_skipped``.
 
     Raises:
         VerificationError: any step failed; ``reasons`` lists constraint violations.
@@ -217,7 +240,7 @@ def verify_passport(
     try:
         parsed = passport.parse(token, supported_ppt=policy.supported_ppt)
         signer, intermediates = credentials(parsed)
-        chain = validate_chain(signer, intermediates, anchors, at)
+        chain = validate_chain(signer, intermediates, anchors, at, inputs)
         passport.verify(token, signer_verifier(chain.path[0]), supported_ppt=policy.supported_ppt)
     except (passport.PassportError, CredentialError) as error:
         raise VerificationError(str(error)) from error
@@ -228,12 +251,27 @@ def verify_passport(
     problems = claimconstraints.check_claims(constraints, parsed.payload)
     if problems:
         raise VerificationError("the claims break the certificate's constraints", problems)
-    if max_age is not None:
-        _check_fresh(parsed.payload["iat"], at, max_age, "token")
+    skipped: list[str] = []
+    if not chain.revocation_checked:
+        skipped.append("revocation of the chain (RFC 5280 sec. 6.1.3(a)(3)) was not checked")
+    if skip_freshness:
+        skipped.append("freshness of iat (RFC 8224 sec. 6.2 Step 4) was not checked")
+    else:
+        _check_fresh(
+            parsed.payload["iat"], at, policy.freshness if max_age is None else max_age, "token"
+        )
+    if originator is None and not skip_authority:
+        raise VerificationError(
+            "the signer's authority over the originating number is not checked: pass "
+            "originator=('tn', number) from the SIP request, or skip_authority=True to decide it "
+            "elsewhere (RFC 8224 sec. 6.2 Step 2, RFC 8226 sec. 9)"
+        )
     verified = Verified(parsed, chain, len(constraints))
     if originator is not None:
         check_originator(verified, originator)
-    return verified
+    else:
+        skipped.append("TN authority of the signer (RFC 8226 sec. 9) was not checked")
+    return dataclasses.replace(verified, checks_skipped=tuple(skipped))
 
 
 def check_originator(verified: Verified, originator: tuple[str, str]) -> None:
@@ -391,6 +429,7 @@ def verify_div_chains(
     call_target: tuple[str, str],
     *,
     policy: Policy | None = None,
+    inputs: pkix.result.PathInputs | None = None,
 ) -> tuple[DivVerdict, ...]:
     """Verify the "div" PASSporTs among ``tokens`` (every Identity header of a request), RFC 8946 sec. 4.2.
 
@@ -420,7 +459,16 @@ def verify_div_chains(
     def check(index: int) -> Verified | VerificationError:
         if index not in cache:
             try:
-                cache[index] = verify_passport(kept[index], credentials, anchors, at, policy=policy)
+                cache[index] = verify_passport(
+                    kept[index],
+                    credentials,
+                    anchors,
+                    at,
+                    policy=policy,
+                    skip_freshness=True,  # step 4 is _judge's, with the innermost window
+                    skip_authority=True,  # step 2 is _judge's, over the div identity
+                    inputs=inputs,
+                )
             except VerificationError as error:
                 cache[index] = error
         return cache[index]
@@ -445,6 +493,7 @@ def verify_div_o(
     call_target: tuple[str, str],
     *,
     policy: Policy | None = None,
+    inputs: pkix.result.PathInputs | None = None,
 ) -> DivVerdict:
     """Verify a "div-o" PASSporT and the PASSporTs nested in its ``opt`` claim (RFC 8946 sec. 5.1).
 
@@ -465,7 +514,16 @@ def verify_div_o(
     current = token
     for depth in range(_MAX_OPT_DEPTH):
         try:
-            verified = verify_passport(current, credentials, anchors, at, policy=policy)
+            verified = verify_passport(
+                current,
+                credentials,
+                anchors,
+                at,
+                policy=policy,
+                skip_freshness=True,  # step 4 is _judge's, with the innermost window
+                skip_authority=True,  # step 2 is _judge's, over the div identity
+                inputs=inputs,
+            )
         except VerificationError as error:
             if depth == 0 and not claims:
                 try:

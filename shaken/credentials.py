@@ -3,9 +3,9 @@
 ``load_certificates`` and ``signer_verifier`` are the parts that need no network and no trust
 decision: parse what was fetched (certificate parsing is ``asn1core``'s, strict DER) and turn a
 certificate's public key into the verifier ``passport.verify`` takes. ``resolve``, which fetches
-from ``x5u`` under bounds and validates the chain to a pinned STI trust anchor, is not written:
-it needs the network rules of ROADMAP.md section 5 and the path validation ``pkix`` has not
-shipped.
+from ``x5u`` under bounds, is not written: it needs the network rules of ROADMAP.md section 5.
+``validate_chain`` validates a chain to a pinned STI trust anchor with ``pkix.validate``, the whole
+of RFC 5280 section 6.1.
 """
 
 from __future__ import annotations
@@ -14,8 +14,8 @@ import datetime
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import pkix.chain
-import pkix.errors
+import pkix
+import pkix.result
 import pkix.validity
 from asn1core import names_equal, pem
 from asn1core.cert import Certificate, parse_certificate
@@ -86,23 +86,33 @@ def resolve(x5u: str | None, x5c: list | None, store: TrustStore) -> Certificate
 class ChainResult:
     """A chain that validated: the path (signer first), the anchor that closed it, and what was proved.
 
-    ``checked`` names every check applied. It is deliberately explicit, because RFC 5280 sec. 6.1
-    is larger than what is checked here: name, policy and path-length constraints, key usage,
-    critical extensions and revocation are not (``pkix`` has not shipped those rows). A caller that
-    needs them must not read ``ChainResult`` as full path validation.
+    ``checked`` names every step ``pkix.validate`` ran and passed, in RFC 5280 sec. 6.1 terms (taken
+    from its own step record, so it cannot claim more than ran): signatures, validity, issuer
+    names, name constraints, CA, path length, key usage, critical extensions and policies.
+    ``not_checked`` names every step it skipped, with its reason. Revocation (sec. 6.1.3(a)(3)) is
+    one of them when the caller waived it with ``allow_unchecked_revocation=True`` instead of
+    passing a checker, and ``revocation_checked`` says so in one bool; no revocation answer is ever
+    implied.
     """
 
     path: tuple[Certificate, ...]
     anchor: Certificate
     checked: tuple[str, ...]
+    not_checked: tuple[str, ...] = ()
+    revocation_checked: bool = False
 
 
-CHECKED = (
-    "issuer name linkage (RFC 5280 sec. 6.1.3(a)(4), 7.1)",
-    "validity period at the given time (sec. 6.1.3(a)(2))",
-    "signature of each certificate under its issuer's key (sec. 6.1.3(a)(1))",
-    "each issuing certificate asserts cA (sec. 4.2.1.9)",
-)
+def _steps(result: pkix.result.PathResult) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    ran: list[str] = []
+    skipped: list[str] = []
+    for step in result.steps:
+        if step.outcome == "ok" and step.step not in ran:
+            ran.append(step.step)
+        elif step.outcome == "skipped":
+            text = f"{step.step}: {step.detail}" if step.detail else step.step
+            if text not in skipped:
+                skipped.append(text)
+    return tuple(ran), tuple(skipped)
 
 
 def validate_chain(
@@ -110,58 +120,79 @@ def validate_chain(
     intermediates: tuple[Certificate, ...],
     anchors: tuple[Certificate, ...],
     at: datetime.datetime,
+    inputs: pkix.result.PathInputs | None = None,
 ) -> ChainResult:
-    """Validate ``signer`` to one of the STI trust ``anchors`` with ``pkix``, as of ``at``.
+    """Validate ``signer`` to one of the STI trust ``anchors`` with ``pkix.validate``, as of ``at``.
 
     RFC 8226 sec. 4 and 7 leave acquisition open and certificate validity to RFC 5280 sec. 6, so
-    this runs the part of that algorithm ``pkix`` provides today (see ``ChainResult.checked``):
-    candidate paths by issuer name, then for each the validity of every certificate, each
-    signature under its issuer's key (the anchor's key closes the path) and the ``cA`` assertion of
-    every issuing certificate. The first candidate that passes wins. The anchors are the caller's
-    pinned STI-CA roots; which roots those are is not decided here (the owner's trust-anchor
-    decision, see ROADMAP.md), and no store is read.
+    this is the whole of that algorithm as ``pkix`` implements it: candidate paths by issuer name,
+    then for each the walk of sec. 6.1 (signature, validity, issuer name, name constraints, basic
+    constraints, path length, key usage, critical extensions and the policy graph). The first
+    candidate that validates wins. The anchors are the caller's pinned STI-CA roots; which roots
+    those are is not decided here (the owner's trust-anchor decision, see ROADMAP.md), and no store
+    is read. ``inputs`` carries the sec. 6.1.1 inputs (initial policy set, constraints, a
+    revocation checker). Without a checker the chain is refused, since ``pkix`` no longer reads
+    "nobody asked" as "not revoked"; a caller that decides not to check revocation passes
+    ``PathInputs(allow_unchecked_revocation=True)``, and the result then says so
+    (``revocation_checked`` is False, ``not_checked`` names the step).
+
+    The trust anchor's own validity at ``at`` is checked here as well, which sec. 6.1 does not ask
+    for: an anchor that has expired is a pinned root nobody has renewed.
 
     A certificate's ``TNAuthList`` is not consulted: ``verify.tn-authority`` does that, after this.
 
     Raises:
-        CredentialError: no candidate path passes; the message says why the last one failed.
+        CredentialError: no candidate path validates, or ``pkix`` could not decide; the message
+            says which step of which section failed.
     """
-    candidates = pkix.chain.candidates(signer, intermediates, anchors)
-    if not candidates:
-        raise CredentialError("no certification path from the signer to an STI trust anchor")
-    why = "no candidate passed"
-    for path in candidates:
+    trust = []
+    for anchor in anchors:
         try:
-            anchor = _check_path(path, anchors, at)
-        except _PathRefusedError as failure:
-            why = str(failure)
-            continue
-        return ChainResult(tuple(path), anchor, CHECKED)
-    raise CredentialError(f"no valid path to an STI trust anchor: {why}")
-
-
-class _PathRefusedError(Exception):
-    pass
-
-
-def _check_path(
-    path: list[Certificate], anchors: tuple[Certificate, ...], at: datetime.datetime
-) -> Certificate:
-    anchor = next((a for a in anchors if names_equal(path[-1].issuer, a.subject)), None)
-    if anchor is None:  # pragma: no cover - candidates() ended the path at an anchor name
-        raise _PathRefusedError("the path does not end at an anchor")
-    issuers = [*path[1:], anchor]
-    for certificate, issuer in zip(path, issuers, strict=True):
-        if not pkix.validity.check_validity(certificate, at).ok:
-            raise _PathRefusedError(f"{certificate.subject} is not valid at {at.isoformat()}")
-        if not pkix.chain.may_issue(issuer):
-            raise _PathRefusedError(
-                f"{issuer.subject} may not issue certificates (cA is not asserted)"
-            )
-        try:
-            pkix.validity.check_signature(certificate, issuer)
+            trust.append(pkix.load_anchor(anchor.raw))
         except pkix.errors.PkixError as error:
-            raise _PathRefusedError(f"signature of {certificate.subject}: {error}") from error
+            raise CredentialError(f"unusable trust anchor {anchor.subject}: {error}") from error
+    result = pkix.validate(signer, trust, at, inputs, intermediates=list(intermediates))
+    if not result.valid:
+        failure = result.failure
+        if failure is not None and failure.step.startswith("6.1.1(a)"):
+            raise CredentialError("no certification path from the signer to an STI trust anchor")
+        if failure is None and result.status == "valid":
+            # The walk accepted the path; pkix refuses it only because revocation was neither
+            # answered nor waived. Say so, and name the way out, instead of "valid".
+            raise CredentialError(
+                "no valid path to an STI trust anchor: revocation was not checked (RFC 5280 sec. "
+                "6.1.3(a)(3)); pass inputs=PathInputs(revocation=<checker>), or "
+                "inputs=PathInputs(allow_unchecked_revocation=True) to accept an unchecked path"
+            )
+        detail = f"{failure.step}: {failure.detail}" if failure is not None else result.status
+        prefix = "pkix could not decide" if result.status == "unsupported" else "no valid path"
+        raise CredentialError(f"{prefix} to an STI trust anchor: {detail}")
+    path, anchor = _locate(signer, intermediates, anchors, trust, at, inputs)
     if not pkix.validity.check_validity(anchor, at).ok:
-        raise _PathRefusedError("the trust anchor is not valid at the given time")
-    return anchor
+        raise CredentialError("the trust anchor is not valid at the given time")
+    ran, skipped = _steps(result)
+    return ChainResult(
+        tuple(path),
+        anchor,
+        (*ran, "trust anchor validity at the given time"),
+        skipped,
+        result.revocation_checked,
+    )
+
+
+def _locate(
+    signer: Certificate,
+    intermediates: tuple[Certificate, ...],
+    anchors: tuple[Certificate, ...],
+    trust: list[pkix.TrustAnchor],
+    at: datetime.datetime,
+    inputs: pkix.result.PathInputs | None,
+) -> tuple[list[Certificate], Certificate]:
+    """The path and anchor ``pkix.validate`` accepted: its first candidate that walks valid."""
+    for path in pkix.candidates(signer, intermediates, [t.issuer for t in trust]):
+        for pinned, certificate in zip(trust, anchors, strict=True):
+            if names_equal(pinned.issuer, path[-1].issuer) and (
+                pkix.result.path_walk(path, pinned, at, inputs).valid
+            ):
+                return path, certificate
+    raise CredentialError("pkix accepted a path that cannot be found again")  # pragma: no cover

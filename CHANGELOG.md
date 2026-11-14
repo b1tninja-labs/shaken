@@ -4,6 +4,10 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ## Unreleased
 
+### Changed
+
+- Secure-by-default change: `credentials.validate_chain` and `verify.verify_passport`, `verify_div_chains` and `verify_div_o` now refuse a chain whose revocation was not checked, because `pkix.PathResult.valid` is False without a revocation checker. `verify_passport`, `verify_div_chains` and `verify_div_o` take `inputs=` (a `pkix.result.PathInputs`) and pass it to the chain walk. Pass `PathInputs(revocation=<checker>)`, or `PathInputs(allow_unchecked_revocation=True)` to accept an unchecked chain; `Verified.checks_skipped` then names the unchecked revocation and `ChainResult.revocation_checked` is False. The refusal's error text names both ways out.
+
 ### Added
 
 - `jws`: strict base64url, the 64-octet ES256 signature format and DER conversion, and an ES256 signer and verifier over `cryptography`.
